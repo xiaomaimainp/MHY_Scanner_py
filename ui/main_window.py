@@ -26,6 +26,10 @@ from utils.update import restart_program
 from core.logger import scanner_log, qr_log, main_log, poll_log, bili_log, gui_log, debug, info, warn, error, LogLevel
 from core.logger import Logger
 
+# 对齐上游 ErYouScanner v2.0.3 的 account_precheck=disabled：官服扫码不预校验
+# stoken，登录态交给 passport 扫码/确认接口判断（本项目实测未出现 -464）。
+ACCOUNT_PRECHECK_ENABLED = False
+
 class QRCodePollingWorker(QObject):
     """二维码轮询工作线程"""
     
@@ -178,6 +182,14 @@ class MainWindow(QMainWindow):
     )
 
     CHANGELOG_HTML = """
+            <h3>2026-11-26</h3>
+            <ul>
+                <li>禁用账号预检：对齐上游 ErYouScanner v2.0.3 的 account_precheck=disabled，登录态交给 passport 扫码/确认接口判断（开关 ACCOUNT_PRECHECK_ENABLED 可切换）</li>
+                <li>依赖按本机版本精确锁定，剔除未使用的 python-dateutil / ffmpeg-python</li>
+                <li>补充 FFmpeg 安装与运行测试说明</li>
+            </ul>
+            <p style='color:gray;font-size:12px;'>注意：本项目未出现 -464；v2_ 兑换失败(retcode=1001) 为非致命警告，不影响正常登录。</p>
+            <hr>
             <h3>2026-10-22</h3>
             <ul>
                 <li>极验升级 v4：改用 /v4/gt4.js，补齐 userInfo（session_id），bind + showCaptcha 并加回退看门狗</li>
@@ -876,11 +888,10 @@ class MainWindow(QMainWindow):
         """
         account = self.selected_account
 
-        # 对齐 C++ ErYou QRCodeForScreen：屏幕扫码不预校验 stoken，直接用账号 token 走
-        # passport 二维码扫码/确认。注意 getCookieAccountInfoBySToken 不认短信登录的 v2_ token，
-        # 故仅对 Cookie 登录（老格式 stoken，非 v2_ 前缀）做登录态预校验；v2_ 账号跳过，
-        # 由后续 passport 二维码接口直接校验（失败会自然返回错误）。
-        if not account.token.startswith("v2_") and not self.api.check_stoken_valid(account.token, account.mid):
+        # 与上游 ErYouScanner v2.0.3 一致：不做账号预检，直接用账号 token 走
+        # passport 二维码扫码/确认；登录态由后续接口自己判断。
+        qr_log("account precheck disabled; starting scan directly", LogLevel.DEBUG)
+        if ACCOUNT_PRECHECK_ENABLED and not self.api.check_stoken_valid(account.token, account.mid):
             gui_log("账号登录状态失效（stoken 校验失败）", LogLevel.ERROR)
             QMessageBox.warning(self, "提示", "登录状态失效，\n请重新添加账号！")
             return

@@ -8,7 +8,7 @@
 - 原始项目 [DSVVA/MHY_Scanner](https://github.com/DSVVA/MHY_Scanner)（原 `Theresa-0328/MHY_Scanner`）
 - 本仓库 fork 自 `MR-LIYA/MHY_Scanner`（该上游仓库现已 404，不可访问）
 
-- **当前版本**：`2026.10.22`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
+- **当前版本**：`2026.11.26`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
 - **项目主页**：<https://github.com/xiaomaimainp/MHY_Scanner_py>
 
 > 自用分支，**不做自动更新**：菜单「设置 → 打开项目主页」直接跳转仓库页面，不下载、不安装安装包。
@@ -53,8 +53,31 @@
 | 操作系统 | Windows 10 21H2 及以上（主要测试环境） |
 | Python | 3.8+ |
 | 内存 | 建议 4GB+ |
-| FFmpeg | 直播流扫描需要（加入 PATH，Win10 21H2+ 通常自带） |
+| FFmpeg | 直播流扫描需要（系统二进制，须加入 PATH，详见下方） |
 | VC++ Redist | 运行打包 exe 需要，[下载地址](https://aka.ms/vs/17/release/vc_redist.x64.exe) |
+
+### FFmpeg（直播流扫描必需）
+
+代码通过 `subprocess` 调用系统 `ffmpeg` 二进制拉流（**不是** pip 包，也非 `ffmpeg-python`），需满足两点：① 已安装 `ffmpeg.exe`；② 其所在目录已加入系统 `PATH`。
+
+**1. 检查是否已安装** —— 命令提示符执行：
+
+```bash
+ffmpeg -version
+```
+
+能输出版本号即为就绪；若提示"不是内部或外部命令"，则需安装。
+
+**2. 安装（任选其一）**：
+
+- 包管理器（推荐）：`winget install Gyan.FFmpeg`，或 `scoop install ffmpeg` / `choco install ffmpeg`
+- 手动：从 <https://www.gyan.dev/ffmpeg/builds/> 下载 `ffmpeg-release-essentials.zip`，解压后将 `bin` 目录（含 `ffmpeg.exe`）的完整路径加入系统环境变量 `PATH`，重启终端生效
+
+**3. 运行测试**：
+
+- 再次执行 `ffmpeg -version` 确认安装成功；
+- 在程序中「监视直播间」选择一个**正在直播**的 B站 / 抖音 房间，状态栏出现"正在连接直播流…"且**不**报"无法打开直播流"，即代表 ffmpeg 拉流正常；
+- 若未安装 ffmpeg，程序会回退 `cv2.VideoCapture`，但 B站流因缺少 `Referer/Origin` 头会返回 403，抖音等场景也更易失败，故**直播流扫描务必安装 ffmpeg**。
 
 ---
 
@@ -69,12 +92,13 @@ python main.py
 
 **可选依赖**：
 
-- `curl_cffi`：模拟真实 TLS 指纹，绕过 WAF `-3503` 风控，提高扫码轮询成功率
-- `PyQt6-WebEngine`：极验滑块验证与 Cookie 刷新需要
+- `curl_cffi`：模拟真实 TLS 指纹，绕过 WAF `-3503` 风控，提高扫码轮询成功率（未装则自动回退 `requests`，功能不受影响）
 
 ```bash
-pip install curl_cffi PyQt6-WebEngine
+pip install curl_cffi
 ```
+
+> `PyQt6-WebEngine` 已包含在 `requirements.txt` 中（极验滑块与 Cookie 刷新必需），无需单独安装。
 
 ---
 
@@ -86,7 +110,7 @@ pip install curl_cffi PyQt6-WebEngine
 2. 用米游社 APP 扫描屏幕上显示的二维码
 3. 手机点击「确认登录」，Token 自动获取并保存到账号列表
 
-> 基于 hoyolab Passport API（`passport-api.miyoushe.com`），确认后 Token 通过 `Set-Cookie` 直接返回，无需 ticket 兑换。
+> 基于米游社 Passport API（`passport-api.mihoyo.com`），确认后 Token 通过 `Set-Cookie` 直接返回，无需 ticket 兑换。
 
 ### 短信登录
 
@@ -130,7 +154,7 @@ pip install curl_cffi PyQt6-WebEngine
 
 | 配置项 | 类型 | 默认值 | 说明 |
 | ------ | ---- | ------ | ---- |
-| `auto_exit` | bool | `true` | 登录成功后自动退出 |
+| `auto_exit` | bool | `false` | 登录成功后自动退出 |
 | `auto_login` | bool | `true` | 自动二次确认登录 |
 | `auto_start` | bool | `false` | 监视直播间时联动监视屏幕 |
 | `always_on_top` | bool | `true` | 窗口始终置顶 |
@@ -178,7 +202,7 @@ MHY_Scanner/
 │   ├── add_account_dialog.py   # 手动添加账号
 │   ├── config_editor.py        # 内置配置编辑器
 │   └── cookie_refresh_dialog.py # Cookie 刷新（抖音/B站）
-├── utils/update.py             # 更新检查
+├── utils/update.py             # 版本信息（日期命名）+ 程序重启（无自动更新）
 ├── hooks/                      # PyInstaller 打包钩子
 ├── Config/                     # 配置文件（自动生成）
 └── log/                        # 日志目录（自动生成）
@@ -234,28 +258,47 @@ pyinstaller --onefile --windowed \
 
 ## 依赖清单
 
-| 依赖 | 最低版本 | 用途 |
-| ------ | ------- | ------ |
-| PyQt6 | ≥6.4.0 | GUI 框架 |
-| PyQt6-WebEngine | ≥6.4.0 | 极验滑块验证、Cookie 刷新浏览器内核 |
-| opencv-python | ≥4.8.0 | 图像处理与二维码检测 |
-| numpy | ≥1.24.0 | 数值计算 |
-| requests | ≥2.31.0 | HTTP 请求 |
-| Pillow | ≥10.0.0 | 图像处理 |
-| mss | ≥9.0.1 | 屏幕截图 |
-| cryptography | ≥41.0.0 | RSA 加密 |
-| python-dateutil | ≥2.8.0 | 日期处理 |
-| qrcode | ≥7.4.0 | 二维码生成 |
-| ffmpeg-python | — | 视频流处理 |
-| pyzbar | ≥0.1.9 | 二维码解码（优先使用） |
+运行时依赖（即 `requirements.txt`，下列版本为**本机测试通过的参考版本**，已写入 `requirements.txt` 锁定）：
 
-**可选**：`curl_cffi`（模拟真实 TLS 指纹绕过 WAF）。
+| 依赖 | 本地版本 | 用途 | 备注 |
+| ------ | ------- | ------ | ------ |
+| PyQt6 | 6.11.0 | GUI 框架 | |
+| PyQt6-WebEngine | 6.11.0 | 极验滑块验证、Cookie 刷新浏览器内核 | **必需**（已含在 requirements） |
+| opencv-python | 5.0.0.93 | 图像取帧与二维码检测（`cv2`） | 非 headless 版 |
+| numpy | 2.5.1 | 帧数组处理 | opencv 依赖 |
+| requests | 2.34.2 | 所有 HTTP 请求 | |
+| Pillow | 12.3.0 | 图片二维码生成（`qrcode[pil]`） | |
+| mss | 10.2.0 | 屏幕截图 | |
+| pyzbar | 0.1.9 | 二维码解码（主用，OpenCV 兜底） | 需系统 zbar 库 |
+| qrcode | 8.2 | 生成登录二维码 | |
+| cryptography | 49.0.0 | BSGamesdk RSA 签名 | |
+| curl_cffi | 0.16.0 | 模拟真实 TLS 指纹绕过 WAF | **可选**：装了才用，未装自动回退 `requests` |
+
+**系统级依赖（非 pip 包）**：
+
+- **FFmpeg**：直播流扫描需要，必须是系统安装的 `ffmpeg` 可执行文件并加入 PATH（代码通过 `subprocess` 调用，**不是** `ffmpeg-python` 这个 pip 包）
+- **VC++ Redist**：运行打包 exe 需要
+
+**打包工具（开发环境单独装，不进运行时依赖）**：
+
+- `PyInstaller==6.21.0`（`hooks/` 下含 `pyzbar` / `PIL` / `curl_cffi` 收集钩子）
+
+> 已剔除的陈旧条目：`python-dateutil`、`ffmpeg-python` 此前误列于此，二者均未在代码中使用。
+> `pywin32` 本地未安装、代码中无引用，无需添加。
 
 ---
 
 ## 更新日志
 
 > 版本号即更新日期，按改动当天填写；无迭代版本号。
+
+### 2026-11-26
+
+- **账号预检禁用**：对齐上游 ErYouScanner v2.0.3 的 `account_precheck=disabled` 策略，官服扫码不再预先调用 `getCookieAccountInfoBySToken` 校验 stoken，登录态交给后续 passport 扫码/确认接口判断。开关见 `ui/main_window.py` 的 `ACCOUNT_PRECHECK_ENABLED`，如需恢复预检可改回 `True`
+- **依赖锁定**：`requirements.txt` 按本机测试通过的版本精确锁定（PyQt6 6.11.0 / opencv-python 5.0.0.93 / numpy 2.5.1 等）；剔除误列的 `python-dateutil`、`ffmpeg-python`，`pywin32` 本地未安装且代码无引用
+- **FFmpeg 说明**：补充系统级安装（`winget`/手动下载加 PATH）与运行测试方法，明确其为系统二进制而非 pip 包
+
+> 注意：本项目实测**未出现** `-464`（该错误出现在 C++ 版 ErYouScanner），本次预检禁用是对齐上游的预防性改动。实测中出现的 `v2_ 兑换失败(retcode=1001)` 属**非致命警告**——兑换失败后仍会用原始 token 走 passport 扫码/确认，登录可正常完成，无需重新短信登录。
 
 ### 2026-10-22
 

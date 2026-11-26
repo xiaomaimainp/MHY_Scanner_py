@@ -13,7 +13,7 @@ import traceback
 from core.logger import update_log, error
 
 # 版本号 = 更新日期（YYYY.MM.DD）。每次改动代码即改为当天日期。
-VERSION = "2026.10.22"
+VERSION = "2026.11.26"
 
 # 本分支仓库地址
 PROJECT_URL = "https://github.com/xiaomaimainp/MHY_Scanner_py"
