@@ -71,12 +71,10 @@ class ScreenScanner(QThread):
 
             while self._running:
                 try:
-                    # mss 会缓存显示器列表；置 None 强制重新枚举，
-                    # 显示器分辨率/缩放/热插拔变化后自动取到最新坐标（自愈）
-                    try:
-                        sct._monitors = None
-                    except AttributeError:
-                        pass
+                    # 直接用 mss 公开的 monitors 属性取主显示器。
+                    # 不要置 sct._monitors = None / []：老版本 mss 在 _monitors 为 None 时
+                    # 直接 self._monitors.append(...) 会触发 AttributeError，
+                    # 置 [] 则不会触发重新枚举、导致 monitors[1] 索引越界。
                     monitor = sct.monitors[1]
                     monitor = {
                         "left": int(monitor["left"]),

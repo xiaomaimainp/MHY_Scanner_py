@@ -26,7 +26,7 @@ from utils.update import restart_program
 from core.logger import scanner_log, qr_log, main_log, poll_log, bili_log, gui_log, debug, info, warn, error, LogLevel
 from core.logger import Logger
 
-# 对齐上游 ErYouScanner v2.0.3 的 account_precheck=disabled：官服扫码不预校验
+# 参考 ErYouScanner v2.0.3 的 account_precheck=disabled：官服扫码不预校验
 # stoken，登录态交给 passport 扫码/确认接口判断（本项目实测未出现 -464）。
 ACCOUNT_PRECHECK_ENABLED = False
 
@@ -182,9 +182,18 @@ class MainWindow(QMainWindow):
     )
 
     CHANGELOG_HTML = """
+            <h3>2026-11-28</h3>
+            <ul>
+                <li>B站选流：放宽 codec/format 参数，遍历候选优先 http_stream+flv+avc，不再盲取第一个</li>
+                <li>抖音容错：ttwid 自动抓取+失败刷新重试；流地址解析扩到 4 种策略与画质阶梯</li>
+                <li>修复老版本 mss 下 sct._monitors 置空导致的 None.append 崩溃</li>
+                <li>许可证版权行改为 xiaomaimainp</li>
+            </ul>
+            <p style='color:gray;font-size:12px;'>注意：选流/容错逻辑借鉴自 ErYouScanner（GPL-3.0）；抖音功能建议实际验证。</p>
+            <hr>
             <h3>2026-11-26</h3>
             <ul>
-                <li>禁用账号预检：对齐上游 ErYouScanner v2.0.3 的 account_precheck=disabled，登录态交给 passport 扫码/确认接口判断（开关 ACCOUNT_PRECHECK_ENABLED 可切换）</li>
+                <li>禁用账号预检：参考 ErYouScanner v2.0.3 的 account_precheck=disabled，登录态交给 passport 扫码/确认接口判断（开关 ACCOUNT_PRECHECK_ENABLED 可切换）</li>
                 <li>依赖按本机版本精确锁定，剔除未使用的 python-dateutil / ffmpeg-python</li>
                 <li>补充 FFmpeg 安装与运行测试说明</li>
             </ul>
@@ -888,7 +897,7 @@ class MainWindow(QMainWindow):
         """
         account = self.selected_account
 
-        # 与上游 ErYouScanner v2.0.3 一致：不做账号预检，直接用账号 token 走
+        # 参考 ErYouScanner v2.0.3：不做账号预检，直接用账号 token 走
         # passport 二维码扫码/确认；登录态由后续接口自己判断。
         qr_log("account precheck disabled; starting scan directly", LogLevel.DEBUG)
         if ACCOUNT_PRECHECK_ENABLED and not self.api.check_stoken_valid(account.token, account.mid):

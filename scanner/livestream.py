@@ -600,31 +600,41 @@ class LiveBili:
             playurl_info = data.get("playurl_info", {})
             playurl = playurl_info.get("playurl", {})
 
+            # 显式选流（对齐 C++ ErYouScanner LiveBili::GetStreamUrl）：
+            # 遍历所有 stream/format/codec，优先 http_stream + flv + avc，
+            # 找不到时退回第一个可用地址。API 返回顺序不保证，不能盲取 [0]。
+            def build_url(codec_item: Dict) -> str:
+                base_url = codec_item.get("base_url", "")
+                for info in codec_item.get("url_info", []) or []:
+                    host = info.get("host", "")
+                    extra = info.get("extra", "")
+                    if host and base_url:
+                        return host + base_url + extra
+                return ""
+
+            fallback_url = ""
             try:
-                stream_list = playurl["stream"]
-                stream = stream_list[0]
-                format_list = stream["format"]
-                fmt = format_list[0]
-                codec_list = fmt["codec"]
-                codec = codec_list[0]
-            except (KeyError, IndexError, TypeError) as e:
+                for stream_item in playurl.get("stream", []) or []:
+                    preferred_protocol = stream_item.get("protocol_name", "") == "http_stream"
+                    for fmt_item in stream_item.get("format", []) or []:
+                        preferred_format = fmt_item.get("format_name", "") == "flv"
+                        for codec_item in fmt_item.get("codec", []) or []:
+                            stream_url = build_url(codec_item)
+                            if not stream_url:
+                                continue
+                            if not fallback_url:
+                                fallback_url = stream_url
+                            if preferred_protocol and preferred_format and codec_item.get("codec_name", "") == "avc":
+                                bili_log(f"选中首选流: {stream_url[:60]}...", LogLevel.DEBUG)
+                                return stream_url
+            except (KeyError, TypeError) as e:
                 bili_log(f"解析流结构失败: {e}, playurl keys={list(playurl.keys()) if isinstance(playurl, dict) else type(playurl).__name__}", LogLevel.WARN)
-                # 输出简要的 playurl 结构帮助调试
                 if isinstance(playurl, dict) and not playurl:
                     bili_log("playurl 为空字典 —— 大概率是游客Cookie无法获取流，需要登录B站账号", LogLevel.ERROR)
-                return ""
 
-            base_url = codec.get("base_url", "")
-            url_info_list = codec.get("url_info", [])
-            if not url_info_list:
-                bili_log("url_info 为空", LogLevel.WARN)
-                return ""
-            extra = url_info_list[0].get("extra", "")
-            host = url_info_list[0].get("host", "")
-
-            full_url = host + base_url + extra
-            bili_log(f"流地址: {full_url[:60]}...", LogLevel.DEBUG)
-            return full_url
+            if fallback_url:
+                bili_log(f"未找到 http_stream+flv+avc，使用兜底流: {fallback_url[:60]}...", LogLevel.WARN)
+            return fallback_url
 
         except Exception as e:
             bili_log(f"GetStreamUrl 异常: {e}", LogLevel.DEBUG)
@@ -700,13 +710,17 @@ class LiveBili:
             bili_log(f"房间在直播 (live_status=1)，开始获取流地址 real_room_id={self.real_room_id}...", LogLevel.DEBUG)
 
             # ---- 第2步: GetLinkByRealRoomID ----
-            # C++ 参数: codec=0, format=0,2, only_audio=0, only_video=0, protocol=0,1, qn=10000, room_id
+            # 对齐 C++ ErYouScanner LiveBili::GetLinkByRealRoomID 的参数：
+            # codec=0,1 format=0,1,2 platform=web protocol=0,1 ptype=8 qn=10000
+            # 候选更多，配合显式选流逻辑挑 http_stream+flv+avc
             play_params = {
-                "codec": "0",
-                "format": "0,2",
+                "codec": "0,1",
+                "format": "0,1,2",
                 "only_audio": "0",
                 "only_video": "0",
+                "platform": "web",
                 "protocol": "0,1",
+                "ptype": "8",
                 "qn": "10000",
                 "room_id": self.real_room_id,
             }
@@ -1097,36 +1111,126 @@ class LiveDouyin:
         douyin_log("使用内置默认Cookie（无已保存Cookie）", LogLevel.WARN, console_only=True)
         return cls._DEFAULT_COOKIE
 
+    # ttwid 自动抓取（对齐 C++ FetchDouyinTtwid / GetOrRefreshDouyinTtwid）
+    _ttwid_cache: str = ""
+    _ttwid_lock = __import__("threading").Lock()
+
+    @classmethod
+    def _fetch_ttwid(cls, room_id: str = "") -> str:
+        """访问直播页，从响应头 Set-Cookie 中提取 ttwid"""
+        try:
+            target = f"https://live.douyin.com/{room_id}" if room_id else "https://live.douyin.com/"
+            resp = requests.get(
+                target,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/120.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                },
+                timeout=5,
+            )
+            import re
+            match = re.search(r"ttwid=([^;\s]+)", resp.headers.get("Set-Cookie", ""), re.I)
+            if match:
+                return match.group(1)
+            # 部分响应把 ttwid 放在 cookies 里
+            return resp.cookies.get("ttwid") or ""
+        except Exception as e:
+            douyin_log(f"抓取 ttwid 异常: {e}", LogLevel.DEBUG)
+            return ""
+
+    @classmethod
+    def _get_or_refresh_ttwid(cls, room_id: str, force_refresh: bool = False) -> str:
+        """带缓存的 ttwid；force_refresh=True 时强制重新抓取"""
+        with cls._ttwid_lock:
+            if not force_refresh and cls._ttwid_cache:
+                return cls._ttwid_cache
+            ttwid = cls._fetch_ttwid(room_id)
+            if ttwid:
+                cls._ttwid_cache = ttwid
+                douyin_log("已抓取新的 ttwid", LogLevel.DEBUG)
+            else:
+                douyin_log("抓取 ttwid 失败", LogLevel.WARN, console_only=True)
+            return cls._ttwid_cache
+
     def _get_stream_link_from_response(self, data: dict) -> str:
         """
-        从 API 响应 data 中提取 FLV 流地址
-        严格对应 C++ 版 GetStreamLinkFromResponse()
+        从 API 响应 data 中提取流地址，对齐 C++ GetStreamLinkFromResponse 的 4 种策略：
+        1) live_core_sdk_data -> stream_data：画质阶梯 origin→uhd→hd→sd→ld→md 的 FLV，
+           再兜底任意画质 FLV，最后兜底 HLS
+        2) pull_datas（双屏直播）-> origin.main.flv
+        3) flv_pull_url -> FULL_HD1/HD1/SD1/SD2 等
+        4) hls_pull_url_map -> 任意 HLS
         """
         try:
             stream_url = data.get("stream_url", {})
+            if not isinstance(stream_url, dict):
+                return ""
 
-            # 方式1: pull_datas -> stream_data (内嵌JSON) -> origin.main.flv
-            pull_datas = stream_url.get("pull_datas")
-            if pull_datas:
-                # pull_datas 是一个 dict，取第一个value
-                for key, double_screen_streams in pull_datas.items():
-                    stream_data_str = double_screen_streams.get("stream_data", "")
-                    if stream_data_str:
-                        stream_data = json.loads(stream_data_str)
-                        flv_url = stream_data["data"]["origin"]["main"]["flv"]
-                        douyin_log(f"FLV流地址(pull_datas): {flv_url[:60]}...", LogLevel.DEBUG)
-                        return flv_url
-                    break  # 只取第一个（与 C++ 的 pullDatas.begin() 一致）
+            preferred_qualities = ["origin", "uhd", "hd", "sd", "ld", "md"]
 
-            # 方式2: live_core_sdk_data -> pull_data.stream_data (内嵌JSON) -> origin.main.flv
+            # 策略1: live_core_sdk_data -> pull_data.stream_data（内嵌JSON）
             live_core = stream_url.get("live_core_sdk_data")
-            if live_core:
+            if isinstance(live_core, dict):
                 stream_data_str = live_core.get("pull_data", {}).get("stream_data", "")
                 if stream_data_str:
                     stream_data = json.loads(stream_data_str)
-                    flv_url = stream_data["data"]["origin"]["main"]["flv"]
-                    douyin_log(f"FLV流地址(live_core_sdk): {flv_url[:60]}...", LogLevel.DEBUG)
-                    return flv_url
+                    resolutions = stream_data.get("data", {})
+                    if isinstance(resolutions, dict):
+                        # 1a: 按画质阶梯取 FLV
+                        for quality in preferred_qualities:
+                            flv = resolutions.get(quality, {}).get("main", {}).get("flv", "")
+                            if flv:
+                                douyin_log(f"FLV流地址(live_core/{quality}): {flv[:60]}...", LogLevel.DEBUG)
+                                return flv
+                        # 1b: 任意画质的 FLV
+                        for quality, detail in resolutions.items():
+                            flv = detail.get("main", {}).get("flv", "") if isinstance(detail, dict) else ""
+                            if flv:
+                                douyin_log(f"FLV流地址(live_core/任意:{quality}): {flv[:60]}...", LogLevel.DEBUG)
+                                return flv
+                        # 1c: 画质阶梯的 HLS（FLV 全失败时）
+                        for quality in preferred_qualities:
+                            hls = resolutions.get(quality, {}).get("main", {}).get("hls", "")
+                            if hls:
+                                douyin_log(f"HLS流地址(live_core/{quality}): {hls[:60]}...", LogLevel.DEBUG)
+                                return hls
+
+            # 策略2: pull_datas（双屏直播），只取第一个（对齐 C++ pullDatas.begin()）
+            pull_datas = stream_url.get("pull_datas")
+            if isinstance(pull_datas, dict) and pull_datas:
+                double_screen_streams = next(iter(pull_datas.values()))
+                stream_data_str = double_screen_streams.get("stream_data", "") if isinstance(double_screen_streams, dict) else ""
+                if stream_data_str:
+                    stream_data = json.loads(stream_data_str)
+                    flv = stream_data.get("data", {}).get("origin", {}).get("main", {}).get("flv", "")
+                    if flv:
+                        douyin_log(f"FLV流地址(pull_datas): {flv[:60]}...", LogLevel.DEBUG)
+                        return flv
+
+            # 策略3: flv_pull_url -> 预定义画质 key -> 任意 key
+            flv_map = stream_url.get("flv_pull_url")
+            if isinstance(flv_map, dict):
+                for key in ["FULL_HD1", "HD1", "SD1", "SD2"]:
+                    url = flv_map.get(key, "")
+                    if url:
+                        douyin_log(f"FLV流地址(flv_pull_url/{key}): {url[:60]}...", LogLevel.DEBUG)
+                        return url
+                for url in flv_map.values():
+                    if url:
+                        return url
+
+            # 策略4: hls_pull_url_map -> 任意 HLS
+            hls_map = stream_url.get("hls_pull_url_map")
+            if isinstance(hls_map, dict):
+                for url in hls_map.values():
+                    if url:
+                        douyin_log(f"HLS流地址(hls_pull_url_map): {url[:60]}...", LogLevel.DEBUG)
+                        return url
 
             return ""
         except Exception as e:
@@ -1142,17 +1246,11 @@ class LiveDouyin:
         info.room_id = self.room_id
 
         try:
-            # ---- 构建请求参数（与C++完全一致） ----
+            # ---- 构建请求参数（对齐 C++ fetchInfo） ----
             user_agent = (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/92.0.4515.159 Safari/537.36"
+                "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             )
-
-            headers = {
-                "User-Agent": user_agent,
-                "Referer": "https://live.douyin.com/",
-                "Cookie": self._get_cookie(),
-            }
 
             params = {
                 "aid": "6383",
@@ -1168,13 +1266,36 @@ class LiveDouyin:
             }
 
             api_url = f"{self.BASE_URL}/webcast/room/web/enter/"
-            douyin_log(f"请求 API: web_rid={self.room_id}", LogLevel.DEBUG)
 
-            resp = requests.get(api_url, params=params, headers=headers, timeout=15)
+            def fetch_info(force_refresh: bool):
+                """请求一次；force_refresh=True 时强制抓取新 ttwid"""
+                ttwid = self._get_or_refresh_ttwid(self.room_id, force_refresh)
+                headers = {
+                    "User-Agent": user_agent,
+                    "Referer": "https://live.douyin.com/",
+                    "Accept": "application/json, text/plain, */*",
+                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                }
+                # 优先用配置里的 Cookie（用户手动登录态），否则用自动抓取的 ttwid
+                cookie = self._get_cookie()
+                if ttwid and "ttwid=" not in cookie:
+                    cookie = f"ttwid={ttwid}; {cookie}"
+                headers["Cookie"] = cookie
+                resp = requests.get(api_url, params=params, headers=headers, timeout=15)
+                return resp
+
+            douyin_log(f"请求 API: web_rid={self.room_id}", LogLevel.DEBUG)
+            resp = fetch_info(False)
             douyin_log(f"API HTTP 状态码: {resp.status_code}", LogLevel.DEBUG)
 
+            # 首次请求失败（风控/空响应）→ 强制刷新 ttwid 重试一次（对齐 C++）
             if resp.status_code != 200 or not resp.text:
-                douyin_log("API 请求失败或无响应", LogLevel.WARN)
+                douyin_log("API 请求失败或无响应，强制刷新 ttwid 重试一次", LogLevel.WARN, console_only=True)
+                resp = fetch_info(True)
+                douyin_log(f"重试 API HTTP 状态码: {resp.status_code}", LogLevel.DEBUG)
+
+            if resp.status_code != 200 or not resp.text:
+                douyin_log("API 重试后仍失败或无响应", LogLevel.WARN)
                 info.status = LiveStreamStatus.Error
                 return info
 

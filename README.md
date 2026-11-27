@@ -4,11 +4,11 @@
 
 来源与参考：
 
-- C++ 侧逻辑对齐 [loqwe/ErYouScanner](https://github.com/loqwe/ErYouScanner)（v2.0.2，原 `loqwe/MHY_Scanner2`）
+- C++ 侧实现参考 [loqwe/ErYouScanner](https://github.com/loqwe/ErYouScanner)（v2.0.2，原 `loqwe/MHY_Scanner2`）
 - 原始项目 [DSVVA/MHY_Scanner](https://github.com/DSVVA/MHY_Scanner)（原 `Theresa-0328/MHY_Scanner`）
-- 本仓库 fork 自 `MR-LIYA/MHY_Scanner`（该上游仓库现已 404，不可访问）
+- 本仓库 fork 自 `MR-LIYA/MHY_Scanner`（GitHub 原仓库已 404；现可在 [GitCode 镜像](https://gitcode.com/MR-LIYA/MHY_Scanner) 查看）
 
-- **当前版本**：`2026.11.26`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
+- **当前版本**：`2026.11.28`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
 - **项目主页**：<https://github.com/xiaomaimainp/MHY_Scanner_py>
 
 > 自用分支，**不做自动更新**：菜单「设置 → 打开项目主页」直接跳转仓库页面，不下载、不安装安装包。
@@ -258,7 +258,7 @@ pyinstaller --onefile --windowed \
 
 ## 依赖清单
 
-运行时依赖（即 `requirements.txt`，下列版本为**本机测试通过的参考版本**，已写入 `requirements.txt` 锁定）：
+运行时依赖（即 `requirements.txt`，下列版本为**本机测试通过的参考版本**，供安装时参考；`requirements.txt` 未固定版本号）：
 
 | 依赖 | 本地版本 | 用途 | 备注 |
 | ------ | ------- | ------ | ------ |
@@ -292,13 +292,22 @@ pyinstaller --onefile --windowed \
 
 > 版本号即更新日期，按改动当天填写；无迭代版本号。
 
+### 2026-11-28
+
+- **B站选流升级**：借鉴 ErYouScanner 的实现，`getRoomPlayInfo` 参数放宽为 `codec=0,1` / `format=0,1,2` 并补 `platform=web` / `ptype=8`；不再盲取 `stream[0]`，改为遍历所有候选、**优先 `http_stream + flv + avc`**，找不到再退回第一个可用地址
+- **抖音容错升级**：借鉴 ErYouScanner v2.0.2 的实现 —— 新增 ttwid 自动抓取与缓存，API 首次失败（风控/空响应）时强制刷新 ttwid 重试一次；流地址解析从 2 条路径扩到 4 种策略（画质阶梯 `origin→uhd→hd→sd→ld→md` 的 FLV → 任意画质 FLV → HLS → `pull_datas` / `flv_pull_url` / `hls_pull_url_map`）
+- **屏幕截图兼容修复**：移除对 mss 私有属性 `_monitors` 的置空 hack——老版本 mss 下触发 `AttributeError: 'NoneType' object has no attribute 'append'`；现在直接用公开的 `sct.monitors` 属性，兼容所有 mss 版本
+- **许可证**：`LICENSE` 版权行由原作者 `MR-LIYA` 改为 `xiaomaimainp`
+
+> 注意：B站/抖音选流升级借鉴自 GPL-3.0 的 ErYouScanner，自用不受影响；若对外分发请遵守相应开源许可。抖音容错逻辑因本地不常用抖音，建议实际使用时验证一次。
+
 ### 2026-11-26
 
-- **账号预检禁用**：对齐上游 ErYouScanner v2.0.3 的 `account_precheck=disabled` 策略，官服扫码不再预先调用 `getCookieAccountInfoBySToken` 校验 stoken，登录态交给后续 passport 扫码/确认接口判断。开关见 `ui/main_window.py` 的 `ACCOUNT_PRECHECK_ENABLED`，如需恢复预检可改回 `True`
-- **依赖锁定**：`requirements.txt` 按本机测试通过的版本精确锁定（PyQt6 6.11.0 / opencv-python 5.0.0.93 / numpy 2.5.1 等）；剔除误列的 `python-dateutil`、`ffmpeg-python`，`pywin32` 本地未安装且代码无引用
+- **账号预检禁用**：参考 ErYouScanner v2.0.3 的 `account_precheck=disabled` 做法，官服扫码不再预先调用 `getCookieAccountInfoBySToken` 校验 stoken，登录态交给后续 passport 扫码/确认接口判断。开关见 `ui/main_window.py` 的 `ACCOUNT_PRECHECK_ENABLED`，如需恢复预检可改回 `True`
+- **依赖清单**：`requirements.txt` 列出运行时依赖（未固定版本号，按本机测试通过的版本可参考下方「依赖清单」表）；剔除误列的 `python-dateutil`、`ffmpeg-python`，`pywin32` 本地未安装且代码无引用
 - **FFmpeg 说明**：补充系统级安装（`winget`/手动下载加 PATH）与运行测试方法，明确其为系统二进制而非 pip 包
 
-> 注意：本项目实测**未出现** `-464`（该错误出现在 C++ 版 ErYouScanner），本次预检禁用是对齐上游的预防性改动。实测中出现的 `v2_ 兑换失败(retcode=1001)` 属**非致命警告**——兑换失败后仍会用原始 token 走 passport 扫码/确认，登录可正常完成，无需重新短信登录。
+> 注意：本项目实测**未出现** `-464`（该错误出现在 C++ 版 ErYouScanner），本次预检禁用是参考同类项目的预防性改动。实测中出现的 `v2_ 兑换失败(retcode=1001)` 属**非致命警告**——兑换失败后仍会用原始 token 走 passport 扫码/确认，登录可正常完成，无需重新短信登录。
 
 ### 2026-10-22
 
@@ -330,5 +339,7 @@ pyinstaller --onefile --windowed \
 
 ## 参考项目
 
-- [loqwe/ErYouScanner](https://github.com/loqwe/ErYouScanner) — C++ 侧对齐对象，二游扫码 v2.0.2（原 `loqwe/MHY_Scanner2`）
+- [xiaomaimainp/MHY_Scanner](https://github.com/xiaomaimainp/MHY_Scanner) — 本项目的 C++ 版（fork 自 DSVVA/MHY_Scanner），功能相仿但实现有差异（如 DXGI 抓屏、多线程解码）
+- [MR-LIYA/MHY_Scanner](https://gitcode.com/MR-LIYA/MHY_Scanner) — 本仓库 fork 来源（GitHub 原仓库已 404，现可在 GitCode 查看）
+- [loqwe/ErYouScanner](https://github.com/loqwe/ErYouScanner) — 同类 C++ 扫码器，本项目部分实现与之相仿（如选流、直播容错），二游扫码 v2.0.2（原 `loqwe/MHY_Scanner2`）
 - [DSVVA/MHY_Scanner](https://github.com/DSVVA/MHY_Scanner) — 原始项目（原 `Theresa-0328/MHY_Scanner`）
