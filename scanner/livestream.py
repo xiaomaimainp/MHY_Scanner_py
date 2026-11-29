@@ -7,7 +7,7 @@ import re
 import traceback
 import requests
 from enum import IntEnum
-from typing import Tuple, Dict, Any
+from typing import Tuple, Dict, Any, Optional
 from core.logger import bili_log, douyin_log, error, LogLevel
 
 
@@ -23,6 +23,86 @@ class LiveStreamStatus(IntEnum):
     Absent = 1      # 直播间不存在
     NotLive = 2     # 未开播
     Error = 3       # 错误
+
+
+def normalize_bili_room_id(value: str) -> str:
+    """从 B站直播间链接/分享文本中提取房间号，纯数字原样返回（对齐 C++ NormalizeBiliRoomID）。"""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    m = re.search(r"live\.bilibili\.com/(?:blanc/)?(\d+)", value, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"[?&](?:room_id|id)=(\d+)", value, re.I)
+    if m:
+        return m.group(1)
+    # b23.tv 短链：HEAD 跟随跳转到最终长链后再解析
+    if re.search(r"b23\.tv/", value, re.I):
+        try:
+            resp = requests.head(value, allow_redirects=True, timeout=5,
+                                 headers={"User-Agent": "Mozilla/5.0"})
+            final_url = resp.url or ""
+            m = re.search(r"live\.bilibili\.com/(?:blanc/)?(\d+)", final_url, re.I)
+            if m:
+                return m.group(1)
+            m = re.search(r"[?&](?:room_id|id)=(\d+)", final_url, re.I)
+            if m:
+                return m.group(1)
+        except Exception as e:
+            bili_log(f"b23.tv 短链解析失败: {e}", LogLevel.DEBUG)
+        return ""
+    # 含 URL 特征但不是已知格式 → 无法解析
+    if re.search(r"https?://|bilibili\.com|[/?&]", value, re.I):
+        return ""
+    return value if value.isdigit() else ""
+
+
+def normalize_douyin_room_id(value: str) -> str:
+    """从抖音直播间链接/分享文本中提取 web_rid（对齐 ErYou NormalizeDouyinRoomID）。"""
+    value = (value or "").strip()
+    if not value:
+        return ""
+    # v.douyin.com 短链：HEAD 跟随跳转
+    if re.search(r"https?://v\.douyin\.com/[A-Za-z0-9]+", value, re.I):
+        try:
+            m = re.search(r"https?://v\.douyin\.com/[A-Za-z0-9]+", value, re.I)
+            resp = requests.head(m.group(0), allow_redirects=True, timeout=5,
+                                 headers={"User-Agent": "Mozilla/5.0"})
+            value = resp.url or value
+        except Exception as e:
+            douyin_log(f"抖音短链解析失败: {e}", LogLevel.DEBUG)
+    m = re.search(r"live\.douyin\.com/([A-Za-z0-9_]+)", value, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"[?&](?:web_rid|room_id|id)=([A-Za-z0-9_]+)", value, re.I)
+    if m:
+        return m.group(1)
+    # 分享文案末尾的纯数字/字母串
+    m = re.search(r"([0-9]{6,})", value)
+    if m:
+        return m.group(1)
+    if re.search(r"https?://|douyin\.com|[/?&]", value, re.I):
+        return ""
+    return value.strip("/")
+
+
+def detect_live_platform(value: str) -> Optional[LivePlatform]:
+    """根据输入文本中的域名自动识别平台，识别不出返回 None。"""
+    value = (value or "").lower()
+    if "bilibili.com" in value or "b23.tv" in value:
+        return LivePlatform.BiliBili
+    if "douyin.com" in value:
+        return LivePlatform.Douyin
+    return None
+
+
+def normalize_room_input(value: str, platform: LivePlatform) -> str:
+    """按平台归一化房间号；平台未指定时先自动识别。"""
+    if platform == LivePlatform.BiliBili:
+        return normalize_bili_room_id(value)
+    if platform == LivePlatform.Douyin:
+        return normalize_douyin_room_id(value)
+    return value
 
 
 class LiveStreamInfo:
@@ -1409,6 +1489,67 @@ def get_stream_url_for_ffmpeg(platform: LivePlatform, room_id: str) -> Tuple[Liv
         return bili.get_live_stream_url()
     else:
         return LiveStreamStatus.Error, ""
+
+
+def fetch_room_detail(platform: LivePlatform, room_id: str) -> Dict[str, Any]:
+    """
+    轻量查询直播间详情（供历史下拉的状态灯/管理界面使用），不取流地址。
+    Returns: {"is_live": bool, "title": str, "uname": str, "status": int}
+    """
+    result: Dict[str, Any] = {"is_live": False, "title": "", "uname": "", "status": 0}
+    if not room_id:
+        return result
+    try:
+        if platform == LivePlatform.BiliBili:
+            resp = requests.get(
+                f"{LiveBili.API_BASE}/room/v1/Room/get_info",
+                params={"id": room_id},
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+                    "Referer": "https://live.bilibili.com/",
+                },
+                timeout=8,
+            )
+            data = (resp.json() or {}).get("data") or {}
+            live_status = int(data.get("live_status", 0))
+            result["is_live"] = live_status == 1
+            result["title"] = data.get("title", "") or ""
+            result["status"] = live_status
+            # get_info 不返回主播名，需单独调 get_anchor_in_room（对齐 ErYouScanner）
+            try:
+                anchor_resp = requests.get(
+                    f"{LiveBili.API_BASE}/live_user/v1/UserInfo/get_anchor_in_room",
+                    params={"roomid": room_id},
+                    headers={"User-Agent": "Mozilla/5.0", "Referer": "https://live.bilibili.com/"},
+                    timeout=8,
+                )
+                anchor_data = (anchor_resp.json() or {}).get("data") or {}
+                info = anchor_data.get("info") or {}
+                result["uname"] = info.get("uname", "") or ""
+            except Exception:
+                pass
+        elif platform == LivePlatform.Douyin:
+            # 抖音直接查 room/web/enter，仅取 status（2=直播中, 4=未开播）
+            resp = requests.get(
+                "https://live.douyin.com/webcast/room/web/enter/",
+                params={"aid": "6383", "app_name": "douyin_web", "web_rid": room_id},
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+                    "Referer": "https://live.douyin.com/",
+                    "Cookie": LiveDouyin._get_cookie(),
+                },
+                timeout=8,
+            )
+            data = (resp.json() or {}).get("data") or {}
+            room = (data.get("room") or {}) if isinstance(data, dict) else {}
+            status = room.get("status", 0)
+            result["is_live"] = status == 2
+            result["title"] = room.get("title", "") or ""
+            result["uname"] = ((room.get("owner") or {}).get("nickname", "")) or ""
+            result["status"] = status
+    except Exception as e:
+        bili_log(f"查询直播间状态失败(platform={platform.name}, id={room_id}): {e}", LogLevel.DEBUG)
+    return result
 
 
 if __name__ == "__main__":

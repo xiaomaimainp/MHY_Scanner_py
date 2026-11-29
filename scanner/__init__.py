@@ -10,4 +10,6 @@ from .scanner import (
 from .livestream import (
     LivePlatform, LiveStreamStatus, LiveStreamInfo,
     LiveBili, LiveDouyin, get_live_info, get_stream_url_for_ffmpeg,
+    normalize_bili_room_id, normalize_douyin_room_id,
+    detect_live_platform, normalize_room_input, fetch_room_detail,
 )

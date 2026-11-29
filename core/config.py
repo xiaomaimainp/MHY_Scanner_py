@@ -127,6 +127,9 @@ class AppConfig:
     last_platform: int = 0  # 0=抖音, 1=BiliBili
     last_room_id_douyin: str = ""
     last_room_id_bilibili: str = ""
+    room_history_douyin: List[str] = field(default_factory=list)
+    room_history_bilibili: List[str] = field(default_factory=list)
+    room_details: dict = field(default_factory=dict)  # key="bili:123"/"douyin:xxx" → {is_live,title,uname}
     douyin_cookie: str = ""         # 抖音直播 Cookie 字符串（空=使用内置默认/自动刷新；扫码登录后含sessionid等）
     bilibili_cookie: str = ""      # B站直播 Cookie 字符串（空=使用自动刷新；扫码登录后含SESSDATA等登录态）
     default_account_uid: str = ""
@@ -205,6 +208,9 @@ class AppConfig:
             last_platform=data.get("last_platform", 0),
             last_room_id_douyin=last_room_douyin,
             last_room_id_bilibili=last_room_bili,
+            room_history_douyin=list(data.get("room_history_douyin", []))[:5],
+            room_history_bilibili=list(data.get("room_history_bilibili", []))[:5],
+            room_details=dict(data.get("room_details", {})),
             douyin_cookie=(data.get("douyin_cookie", "")
                            or data.get("douyin_user_cookie", "")),  # 兼容旧版 douyin_user_cookie
             bilibili_cookie=(data.get("bilibili_cookie", "")
@@ -252,6 +258,9 @@ class AppConfig:
             "last_platform": self.last_platform,
             "last_room_id_douyin": self.last_room_id_douyin,
             "last_room_id_bilibili": self.last_room_id_bilibili,
+            "room_history_douyin": self.room_history_douyin[:5],
+            "room_history_bilibili": self.room_history_bilibili[:5],
+            "room_details": self.room_details,
             "log_output_mode": self.log_output_mode,
             "log_level": self.log_level,
             "editor_font": self.editor_font,
@@ -267,6 +276,19 @@ class AppConfig:
             self.last_room_id_douyin = room_id
         else:
             self.last_room_id_bilibili = room_id
+
+    def get_room_history(self, platform: int) -> List[str]:
+        """获取指定平台的直播间历史（最多 5 条）"""
+        return self.room_history_douyin if platform == 0 else self.room_history_bilibili
+
+    def add_room_history(self, platform: int, room_id: str):
+        """头插去重保存历史，最多 5 条"""
+        room_id = (room_id or "").strip()
+        if not room_id:
+            return
+        history = self.room_history_douyin if platform == 0 else self.room_history_bilibili
+        history[:] = [item for item in history if item != room_id][:4]
+        history.insert(0, room_id)
 
 
 class ConfigManager:
@@ -452,6 +474,40 @@ class ConfigManager:
         self._config.set_last_room_id(self._config.last_platform, value)
         self.save_settings()
 
+    def update_room_history(self, platform: int, room_id: str):
+        self._config.add_room_history(platform, room_id)
+        self.save_settings()
+
+    @staticmethod
+    def room_key(platform: int, room_id: str) -> str:
+        return ("douyin" if platform == 0 else "bili") + ":" + room_id
+
+    def get_room_detail(self, platform: int, room_id: str) -> dict:
+        return self._config.room_details.get(self.room_key(platform, room_id), {})
+
+    def update_room_detail(self, platform: int, room_id: str, detail: dict):
+        key = self.room_key(platform, room_id)
+        self.update_room_detail_by_key(key, detail)
+
+    def update_room_detail_by_key(self, key: str, detail: dict):
+        existing = self._config.room_details.get(key, {})
+        existing.update(detail)
+        self._config.room_details[key] = existing
+        self.save_settings()
+
+    def remove_room(self, platform: int, room_id: str):
+        # 同一房间号可能因早期平台选错同时存在于两个平台的历史里，
+        # 删除时按 room_id 从两边都清掉，避免「删了又冒出来」。
+        for p in (0, 1):
+            history = self._config.room_history_douyin if p == 0 else self._config.room_history_bilibili
+            if room_id in history:
+                history.remove(room_id)
+            self._config.room_details.pop(self.room_key(p, room_id), None)
+            if self._config.get_last_room_id(p) == room_id:
+                self._config.set_last_room_id(p, "")
+        self.clear_account_room_refs(room_id)
+        self.save_settings()
+
     def update_log_output_mode(self, value: str):
         self._config.log_output_mode = value
         self.save_settings()
@@ -478,6 +534,16 @@ class ConfigManager:
                 acc.last_room_id = room_id
                 self.save_accounts()
                 return
+
+    def clear_account_room_refs(self, room_id: str):
+        """删除直播间时清掉所有账号对该房间的引用，防止切换账号后旧房间号又冒出来"""
+        changed = False
+        for acc in self._config.accounts:
+            if acc.last_room_id == room_id:
+                acc.last_room_id = ""
+                changed = True
+        if changed:
+            self.save_accounts()
 
     def add_account(self, account: Account):
         """添加/更新账号"""

@@ -8,7 +8,7 @@
 - 原始项目 [DSVVA/MHY_Scanner](https://github.com/DSVVA/MHY_Scanner)（原 `Theresa-0328/MHY_Scanner`）
 - 本仓库 fork 自 `MR-LIYA/MHY_Scanner`（GitHub 原仓库已 404；现可在 [GitCode 镜像](https://gitcode.com/MR-LIYA/MHY_Scanner) 查看）
 
-- **当前版本**：`2026.11.28`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
+- **当前版本**：`2026.11.29`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
 - **项目主页**：<https://github.com/xiaomaimainp/MHY_Scanner_py>
 
 > 自用分支，**不做自动更新**：菜单「设置 → 打开项目主页」直接跳转仓库页面，不下载、不安装安装包。
@@ -26,7 +26,9 @@
 - **B站崩坏3登录**：BiliBili 服账号密码登录
 - **Cookie 刷新**：抖音 / B站 Cookie 刷新（设置 → 刷新Cookie）
 - **屏幕扫描**：监视屏幕中出现的游戏内二维码，一键确认登录
-- **直播流扫描**：从 B站 / 抖音直播间实时检测二维码并自动登录
+- **直播流扫描**：从 B站 / 抖音直播间实时检测二维码并自动登录；输入框支持**粘贴完整链接/分享文案自动识别平台并提取房间号**（`b23.tv` / `v.douyin.com` 短链自动跟随跳转）
+- **直播间管理**：历史直播间下拉带**开播/未开播状态灯**（启动时后台查询），菜单「直播间管理 → 管理直播间…」可增删改、刷新状态
+- **二维码已用容错**：服务端返回 `-107 二维码已被使用` 时不再弹错误框、不停扫描，自动等待下一张二维码
 - **多账号管理**：多账号存储、默认账号标记、服务器与备注编辑
 - **四种游戏**：崩坏3、原神、星穹铁道、绝区零
 - **双服务器**：官服 + BiliBili 服（崩坏3）
@@ -130,9 +132,23 @@ pip install curl_cffi
 
 ### 屏幕 / 直播流扫描
 
-1. 右侧选择平台并填写直播间号（留空则扫描屏幕）
-2. 点击「开始监视」
+1. 「直播平台」选择 BiliBili 或抖音；「直播间」可直接粘贴完整链接或分享文案（如 `https://live.bilibili.com/23808550`），程序**自动识别平台并提取房间号**，也可纯手动填 ID
+2. 点击「开始监视」（若直播间为空则扫描屏幕）
 3. 游戏内打开扫码登录界面，程序自动检测并确认
+4. 历史下拉每项带绿/红灯显示开播状态（启动时后台查询，可在「直播间管理」手动刷新）
+
+> 直播流二维码可能被其他账号扫过，此时服务端返回 `-107 二维码已被使用`。程序会提示"等待下一张二维码"并继续扫描，不弹错误框、不中断，等画面上出现新二维码即可。
+
+### 直播间管理
+
+菜单「直播间管理 → 管理直播间…」打开管理窗口：
+
+| 操作 | 说明 |
+| ------ | ------ |
+| 添加 | 输入房间号或完整链接，平台选「自动识别」即可；自动提取房间号并加入历史 |
+| 刷新状态 | 后台批量查询各直播间开播状态，更新绿/红灯、标题、主播 |
+| 设为当前直播间 | 将选中项设为当前使用的直播间 |
+| 删除选中 | 从历史和详情缓存中移除，同时清理各账号对该房间的引用 |
 
 ### 账号管理
 
@@ -159,7 +175,11 @@ pip install curl_cffi
 | `auto_start` | bool | `false` | 监视直播间时联动监视屏幕 |
 | `always_on_top` | bool | `true` | 窗口始终置顶 |
 | `last_platform` | int | `0` | 上次使用的直播平台 |
-| `room_id` | string | `""` | 上次输入的直播间号 |
+| `last_room_id_douyin` | string | `""` | 抖音上次使用的直播间号 |
+| `last_room_id_bilibili` | string | `""` | B站上次使用的直播间号 |
+| `room_history_douyin` | list | `[]` | 抖音直播间历史（最多 5 条） |
+| `room_history_bilibili` | list | `[]` | B站直播间历史（最多 5 条） |
+| `room_details` | object | `{}` | 房间状态缓存（key 如 `bili:123` → 开播状态/标题/主播） |
 | `log_output_mode` | string | `"console"` / `"file"` | 日志输出模式 |
 | `log_level` | int | `0` / `2` | 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR |
 | `editor_font_cn` | string | `"Microsoft YaHei"` | 编辑器中文字体 |
@@ -200,6 +220,7 @@ MHY_Scanner/
 │   ├── geetest_verify.py       # 极验 v4 滑块验证对话框
 │   ├── account_manager.py      # 账号管理器
 │   ├── add_account_dialog.py   # 手动添加账号
+│   ├── room_dialog.py          # 直播间管理界面 + 状态灯 delegate + 状态查询线程
 │   ├── config_editor.py        # 内置配置编辑器
 │   └── cookie_refresh_dialog.py # Cookie 刷新（抖音/B站）
 ├── utils/update.py             # 版本信息（日期命名）+ 程序重启（无自动更新）
@@ -291,6 +312,21 @@ pyinstaller --onefile --windowed \
 ## 更新日志
 
 > 版本号即更新日期，按改动当天填写；无迭代版本号。
+
+### 2026-11-29
+
+- **二维码已用容错**：`PandaScanQRCode` 返回 `-107 二维码已被使用` 时（`api/api.py` 携带 retcode，新增 `PANDA_RETCODE_QR_USED` 常量），不再弹「扫码确认失败！」误导弹窗、不中断扫描，改为日志提示「二维码已被使用，等待下一张二维码…（第 N 次）」并继续扫描；`_last_ticket` 保持不变以防同一张失效码被逐帧重复提交
+- **直播间输入智能化**（参考 ErYouScanner / 本仓库 C++ 版）：
+  - 输入框 `QLineEdit` → 可编辑 `QComboBox`，去掉 12 位数字限制；支持粘贴完整链接/分享文案自动识别平台并提取房间号，`b23.tv` / `v.douyin.com` 短链 HEAD 跟随跳转
+  - 新增 `normalize_bili_room_id` / `normalize_douyin_room_id` / `detect_live_platform` / `normalize_room_input`（`scanner/livestream.py`）
+  - 平台自动识别后联动切换下拉；失焦/回车归一化；历史下拉选中即加载
+- **直播间管理界面**（`ui/room_dialog.py`）：历史下拉项带开播/未开播状态灯（绿/红，参考 ErYouScanner `LiveRoomItemDelegate`）；菜单「直播间管理 → 管理直播间…」支持添加/删除/设为当前/刷新状态；启动时后台批量查询状态（最多 20 个），B站主播名走 `get_anchor_in_room` 接口
+- **配置扩展**：`config.json` 新增 `room_history_douyin/bilibili`、`room_details`；删除房间时**同时清理两个平台的历史与详情缓存**及各账号引用，避免同一房间号在两个平台各存一份导致「删了又冒出来」
+- **布局调整**：直播间区域改为单行紧凑排布（标签固定 60px、平台下拉 96px、直播间输入框占满剩余宽度）；账号表格与直播间管理表格表头/数据居中，列宽优化（UID/服务器按内容，用户名/备注拉伸）
+- **Pylance 修复**：`curl_requests.Session()` 加 `assert` 收窄 Optional；RSA 公钥用 `cast(rsa.RSAPublicKey, ...)` 消除 encrypt 属性误报
+- **版本号统一**：`utils/update.py`、`README.md`、程序内更新日志统一为 `2026.11.29`
+
+> 本次直播间链接解析/状态灯参考自 GPL-3.0 的 ErYouScanner，自用不受影响；若对外分发请遵守相应开源许可。抖音链接解析与状态灯建议实际直播场景验证一次。
 
 ### 2026-11-28
 

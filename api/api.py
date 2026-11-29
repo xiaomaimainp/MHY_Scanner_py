@@ -180,6 +180,10 @@ PASSPORT_PANDA_APP_ID = "bll8iq97cem8"
 PASSPORT_SCAN_QR = f"{PASSPORT_BASE}/account/ma-cn-passport/app/scanQRLogin"
 PASSPORT_CONFIRM_QR = f"{PASSPORT_BASE}/account/ma-cn-passport/app/confirmQRLogin"
 
+# PandaScanQRCode 服务端返回码：-107 表示二维码已被使用/过期（常见于直播流延迟，
+# 二维码已被其他账号扫过）。此类失败应继续等待下一张二维码，而非中止扫描。
+PANDA_RETCODE_QR_USED = -107
+
 # ── 米游社扫码登录（对齐 C++ MhyApi.hpp GetLoginQrcodeUrl / GetQRCodeState） ──
 # 对齐 C++ 使用 passport-api.mihoyo.com 的 app 版端点（非 miyoushe 的 web 版），
 # 这样 Confirmed 时 data["data"]["tokens"][0]["token"] 即为 stoken，
@@ -878,17 +882,22 @@ class MhyApi:
                 break
         return qr_code[value_begin:value_end]
 
-    def panda_scan_qrcode(self, scan_url: str, ticket: str, app_id: int) -> str:
+    def panda_scan_qrcode(self, scan_url: str, ticket: str, app_id: int) -> Tuple[str, int]:
         """
         Panda 扫码（对齐 C++ PandaScanQRCode）
 
-        向游戏内二维码对应的 scan 端点发送扫码请求，返回 passport 二维码 URL
-        （passport_qr_url），后续用 ScanPassportQRLogin / ConfirmPassportQRLogin 处理。
+        向游戏内二维码对应的 scan 端点发送扫码请求，返回 (passport 二维码 URL, retcode)。
+        passport_qr_url 后续用 ScanPassportQRLogin / ConfirmPassportQRLogin 处理。
         请求体与 C++ 完全一致：passport_app_id + ticket + app_id + device + ts
+
+        Returns:
+            (passport_qr_url, retcode)：成功时 retcode=0 且 passport_qr_url 非空；
+            失败时 passport_qr_url=""。retcode=-107（PANDA_RETCODE_QR_USED）
+            表示二维码已被使用，调用方应继续等待下一张二维码而不是报错中止。
         """
         if not scan_url or not ticket:
             qr_log("[panda_scan] 缺少 scan_url 或 ticket", LogLevel.WARN)
-            return ""
+            return "", -1
 
         data = {
             "passport_app_id": PASSPORT_PANDA_APP_ID,
@@ -910,16 +919,17 @@ class MhyApi:
             result = resp.json()
             qr_log(f"[panda_scan] response: {result}", LogLevel.DEBUG)
 
-            if result.get("retcode", -1) != 0:
-                qr_log(f"[panda_scan] retcode={result.get('retcode')} msg={result.get('message')}", LogLevel.WARN)
-                return ""
+            retcode = result.get("retcode", -1)
+            if retcode != 0:
+                qr_log(f"[panda_scan] retcode={retcode} msg={result.get('message')}", LogLevel.WARN)
+                return "", retcode
 
-            passport_url = result.get("data", {}).get("passport_qr_url", "")
+            passport_url = (result.get("data") or {}).get("passport_qr_url", "")
             qr_log(f"[panda_scan] passport_qr_url={'有' if passport_url else '无'}", LogLevel.DEBUG)
-            return passport_url
+            return passport_url, retcode
         except Exception as e:
             qr_log(f"[panda_scan] 异常: {e}", LogLevel.ERROR)
-            return ""
+            return "", -1
 
     def _passport_qr_login(self, passport_qr_url: str, stoken: str, mid: str, confirm: bool) -> bool:
         """

@@ -3,7 +3,7 @@ import sys
 import threading
 import requests
 from urllib.parse import urlparse, parse_qs
-from typing import Optional
+from typing import Optional, List, Tuple
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QLabel, QTableWidget, QTableWidgetItem,
@@ -15,12 +15,16 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSlot, QTimer, QRegularExpression, QModelIndex, QThread, QObject, pyqtSignal
 from PyQt6.QtGui import QAction, QActionGroup, QIcon, QCursor, QRegularExpressionValidator, QBrush, QColor, QPixmap, QPainter, QPen
 
-from scanner import ScreenScanner, StreamScanner, LivePlatform, get_live_info, LiveStreamStatus, LiveDouyin, LiveBili
+from scanner import (
+    ScreenScanner, StreamScanner, LivePlatform, get_live_info, LiveStreamStatus, LiveDouyin, LiveBili,
+    normalize_bili_room_id, normalize_douyin_room_id, detect_live_platform, normalize_room_input,
+)
 from .account_manager import AccountManager
 from core.config import ConfigManager, Account, get_base_dir
 from .config_editor import ConfigEditor
 from .cookie_refresh_dialog import CookieRefreshDialog
-from api import MhyApi, GameType, ServerType, ScanRet, LoginQRCodeState
+from .room_dialog import RoomItemDelegate, RoomManagerDialog, StatusCheckWorker
+from api import MhyApi, GameType, ServerType, ScanRet, LoginQRCodeState, PANDA_RETCODE_QR_USED
 from .login_window import LoginWindow
 from utils.update import restart_program
 from core.logger import scanner_log, qr_log, main_log, poll_log, bili_log, gui_log, debug, info, warn, error, LogLevel
@@ -182,6 +186,17 @@ class MainWindow(QMainWindow):
     )
 
     CHANGELOG_HTML = """
+            <h3>2026-11-29</h3>
+            <ul>
+                <li>二维码已用容错：PandaScanQRCode 返回 -107 时不再弹「扫码确认失败」，改为提示「二维码已被使用，等待下一张」并继续扫描；_last_ticket 保持不变防止同一张失效码逐帧重复提交</li>
+                <li>直播间输入智能化：输入框改为可编辑 ComboBox，支持粘贴完整链接/分享文案自动识别平台并提取房间号，b23.tv / v.douyin.com 短链自动跟随跳转；失焦/回车归一化，历史项选中即加载</li>
+                <li>直播间管理：菜单「直播间管理 → 管理直播间…」支持添加/删除/设为当前/刷新状态；历史下拉带开播/未开播状态灯（启动后台查询，B站主播名走 get_anchor_in_room）</li>
+                <li>配置扩展：新增 room_history_douyin/bilibili 与 room_details；删除房间时清理两个平台的历史与账号引用，避免「删了又冒出来」</li>
+                <li>UI 调整：账号表格与直播间管理表格居中显示；布局间距与控件宽度优化</li>
+                <li>修复 Pylance 类型误报（curl_requests Optional、RSA 公钥 encrypt）</li>
+            </ul>
+            <p style='color:gray;font-size:12px;'>注意：直播间链接解析/状态灯参考自 ErYouScanner（GPL-3.0），自用不受影响；抖音链接解析建议实际验证。</p>
+            <hr>
             <h3>2026-11-28</h3>
             <ul>
                 <li>B站选流：放宽 codec/format 参数，遍历候选优先 http_stream+flv+avc，不再盲取第一个</li>
@@ -279,13 +294,19 @@ class MainWindow(QMainWindow):
         self._hovered_row = -1  # 悬浮高亮行
         self.should_restart = False  # 是否需要重启
         self._screen_auto_started = False  # 是否由「监视直播间」联动自动启动的屏幕监视
+        self._qr_used_count = 0  # 连续遇到「二维码已被使用」的次数，拿到有效码后清零
+        self._suppress_room_text_signal = False  # 程序化设置房间号文本时，抑制 textChanged 的平台重判
 
         # 初始化UI
         self.init_ui()
         
         # 加载账号
         self.load_accounts()
-        
+
+        # 启动时后台刷新直播间开播状态（不阻塞 UI）
+        self._room_status_thread = None
+        self.refresh_room_status_async()
+
         # 注意：勾选「启动时自动监视屏幕」不再在启动时自动开始监视屏幕，
         # 而是改为在按下「监视直播间」时联动同时启动屏幕监视。
 
@@ -305,6 +326,8 @@ class MainWindow(QMainWindow):
         
         # 主布局
         main_layout = QVBoxLayout()
+        main_layout.setSpacing(6)
+        main_layout.setContentsMargins(10, 6, 10, 6)
         central_widget.setLayout(main_layout)
         
         # 状态栏：左侧账号信息，右侧监视状态
@@ -320,27 +343,42 @@ class MainWindow(QMainWindow):
         
         # 直播间设置区域
         stream_layout = QGridLayout()
-        
-        # 平台选择
-        stream_layout.addWidget(QLabel("直播平台:"), 0, 0)
+        stream_layout.setVerticalSpacing(6)
+        stream_layout.setHorizontalSpacing(8)
+        stream_layout.setContentsMargins(0, 0, 0, 0)
+
+        # 平台选择（标签左对齐 + 固定宽度，两行标签与输入框都对齐）
+        platform_label = QLabel("直播平台:")
+        platform_label.setFixedWidth(72)
+        room_label = QLabel("直播间:")
+        room_label.setFixedWidth(72)
+        stream_layout.addWidget(platform_label, 0, 0)
         self.platform_combo = QComboBox()
         self.platform_combo.addItems(["抖音", "BiliBili"])
         self.platform_combo.setCurrentIndex(self.config.config.last_platform)
         self.platform_combo.currentIndexChanged.connect(self.on_platform_changed)
         stream_layout.addWidget(self.platform_combo, 0, 1, 1, 2)
 
-        # 直播间ID
-        stream_layout.addWidget(QLabel("直播间ID:"), 1, 0)
-        self.room_id_edit = QLineEdit()
-        self.room_id_edit.setPlaceholderText("输入直播间ID（最多12位数字）")
-        self.room_id_edit.setMaxLength(12)  # 限制最多12位数字
-        # 使用正则表达式验证器：只允许1-12位数字
-        room_id_validator = QRegularExpressionValidator(QRegularExpression("^[0-9]{1,12}$"), self)
-        self.room_id_edit.setValidator(room_id_validator)
-        self.room_id_edit.textChanged.connect(self.on_room_id_changed)  # 文本变化时保存
+        # 直播间（可编辑 ComboBox：支持纯 ID / 完整链接 / 分享文案，带历史下拉）
+        stream_layout.addWidget(room_label, 1, 0)
+        self.room_id_edit = QComboBox()
+        self.room_id_edit.setEditable(True)
+        self.room_id_edit.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._room_delegate = RoomItemDelegate(self.room_id_edit.view())
+        self.room_id_edit.setItemDelegate(self._room_delegate)
+        self._room_line_edit = self.room_id_edit.lineEdit()
+        if self._room_line_edit:
+            self._room_line_edit.setPlaceholderText("直播间ID或链接（B站/抖音）")
+            self._room_line_edit.setClearButtonEnabled(True)
+            # 输入时只做平台自动识别，不改写文本，避免打断输入
+            self._room_line_edit.textChanged.connect(self.on_room_input_text_changed)
+            # 失焦/回车时归一化并保存历史
+            self._room_line_edit.editingFinished.connect(self.on_room_input_editing_finished)
+        # 选中历史项时也保存
+        self.room_id_edit.activated.connect(self.on_room_history_activated)
         stream_layout.addWidget(self.room_id_edit, 1, 1, 1, 2)
-        # 初始化时加载对应平台的直播间ID
-        self.room_id_edit.setText(self.config.config.get_last_room_id(self.config.config.last_platform))
+        # 初始化时加载对应平台的直播间ID与历史
+        self._reload_room_history(self.config.config.last_platform, keep_current=False)
         
         main_layout.addLayout(stream_layout)
         
@@ -359,6 +397,10 @@ class MainWindow(QMainWindow):
         self.account_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.account_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         self.account_table.setColumnWidth(0, 18)
+        self.account_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)  # UID
+        self.account_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)  # 服务器
+        self.account_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)  # 用户名
+        self.account_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)  # 备注
         self.account_table.horizontalHeader().setStyleSheet(
             "QHeaderView::section:first { border-right: none; }"
         )
@@ -429,7 +471,7 @@ class MainWindow(QMainWindow):
         
         # 账号管理菜单
         account_menu = menubar.addMenu("账号管理")
-        
+
         add_account_action = QAction("添加账号", self)
         add_account_action.triggered.connect(self.show_add_account_dialog)
         account_menu.addAction(add_account_action)
@@ -443,7 +485,13 @@ class MainWindow(QMainWindow):
         self.set_default_action = QAction("设置为默认账号", self)
         self.set_default_action.triggered.connect(self.set_default_account)
         account_menu.addAction(self.set_default_action)
-        
+
+        # 直播间管理菜单
+        room_menu = menubar.addMenu("直播间管理")
+        manage_rooms_action = QAction("管理直播间…", self)
+        manage_rooms_action.triggered.connect(self.show_room_manager)
+        room_menu.addAction(manage_rooms_action)
+
         # 设置菜单
         settings_menu = menubar.addMenu("设置")
         
@@ -613,20 +661,88 @@ class MainWindow(QMainWindow):
     
     @pyqtSlot()
     def on_platform_changed(self):
-        """平台改变"""
+        """平台改变：加载该平台的上次房间号与历史"""
         platform = self.platform_combo.currentIndex()
         self.config.update_last_platform(platform)
-        # 加载对应平台的直播间ID（阻断信号，避免触发 textChanged → 回写导致覆盖）
+        self._reload_room_history(platform, keep_current=False)
+
+    def _set_room_text_quietly(self, text: str):
+        """程序化设置房间号文本：抑制平台重判，但保留 lineEdit 的 textChanged 以刷新清除按钮"""
+        self._suppress_room_text_signal = True
         self.room_id_edit.blockSignals(True)
-        self.room_id_edit.setText(self.config.config.get_last_room_id(platform))
-        self.room_id_edit.blockSignals(False)
-    
+        try:
+            self.room_id_edit.setCurrentText(text)
+        finally:
+            self.room_id_edit.blockSignals(False)
+            self._suppress_room_text_signal = False
+
+    def _reload_room_history(self, platform: int, keep_current: bool = False):
+        """刷新房间号下拉历史；keep_current=True 时保留当前输入文本"""
+        current = self.room_id_edit.currentText().strip() if keep_current else ""
+        self._suppress_room_text_signal = True
+        self.room_id_edit.blockSignals(True)
+        try:
+            self.room_id_edit.clear()
+            for item in self.config.config.get_room_history(platform):
+                if item and self.room_id_edit.findText(item) < 0:
+                    self.room_id_edit.addItem("")  # 显示文本由 delegate 绘制
+                    idx = self.room_id_edit.count() - 1
+                    detail = self.config.get_room_detail(platform, item)
+                    self.room_id_edit.setItemData(idx, item, Qt.ItemDataRole.UserRole)
+                    self.room_id_edit.setItemData(idx, platform, Qt.ItemDataRole.UserRole + 1)
+                    self.room_id_edit.setItemData(idx, bool(detail.get("is_live")), Qt.ItemDataRole.UserRole + 2)
+                    self.room_id_edit.setItemData(idx, detail.get("title", ""), Qt.ItemDataRole.UserRole + 3)
+                    self.room_id_edit.setItemData(idx, detail.get("uname", ""), Qt.ItemDataRole.UserRole + 4)
+            if current:
+                self.room_id_edit.setCurrentText(current)
+            else:
+                self.room_id_edit.setCurrentText(self.config.config.get_last_room_id(platform))
+        finally:
+            self.room_id_edit.blockSignals(False)
+            self._suppress_room_text_signal = False
+
     @pyqtSlot(str)
-    def on_room_id_changed(self, room_id: str):
-        """直播间ID改变时保存"""
-        # 保存全局的直播间ID
+    def on_room_input_text_changed(self, text: str):
+        """输入时自动识别平台（B站/抖音链接），不改文本，避免打断输入"""
+        if self._suppress_room_text_signal:
+            return
+        detected = detect_live_platform(text)
+        if detected is not None and detected != self.platform_combo.currentIndex():
+            self.platform_combo.blockSignals(True)
+            self.platform_combo.setCurrentIndex(int(detected))
+            self.platform_combo.blockSignals(False)
+            self.config.update_last_platform(int(detected))
+            self._reload_room_history(int(detected), keep_current=True)
+
+    @pyqtSlot()
+    def on_room_input_editing_finished(self):
+        """失焦/回车：归一化房间号并保存历史"""
+        raw = self.room_id_edit.currentText().strip()
+        if not raw:
+            return
+        platform = LivePlatform(self.platform_combo.currentIndex())
+        room_id = normalize_room_input(raw, platform)
+        if not room_id:
+            gui_log("无法从输入中解析直播间ID，请检查链接或直接输入房间号", LogLevel.WARN)
+            return
+        self._set_room_text_quietly(room_id)
+        self._save_room_id(room_id)
+
+    @pyqtSlot(int)
+    def on_room_history_activated(self, index: int):
+        """从历史下拉选中一项（显示文本为空，房间号存在 UserRole）"""
+        room_id = str(self.room_id_edit.itemData(index, Qt.ItemDataRole.UserRole) or "").strip()
+        if not room_id:
+            room_id = self.room_id_edit.itemText(index).strip()
+        if room_id:
+            self._set_room_text_quietly(room_id)
+            self._save_room_id(room_id)
+
+    def _save_room_id(self, room_id: str):
+        """统一保存房间号：全局 + 当前平台历史 + 当前账号"""
+        platform = self.platform_combo.currentIndex()
         self.config.update_last_room_id(room_id)
-        # 如果有选中账号，也保存到该账号
+        self.config.update_room_history(platform, room_id)
         if self.selected_account:
             self.config.update_account_room_id(
                 self.selected_account.uid,
@@ -908,11 +1024,25 @@ class MainWindow(QMainWindow):
         scan_url = MhyApi.get_qrcode_scan_url(app_id)
         qr_log(f"PandaScanQRCode: scan_url={scan_url}, app_id={app_id}", LogLevel.DEBUG)
 
-        passport_url = self.api.panda_scan_qrcode(scan_url, ticket, app_id)
+        passport_url, retcode = self.api.panda_scan_qrcode(scan_url, ticket, app_id)
         if not passport_url:
+            if retcode == PANDA_RETCODE_QR_USED:
+                # 二维码已被使用/过期（直播流延迟时常见：画面上的码已被别人扫过）。
+                # 这类失败不是本程序错误，不弹「扫码确认失败」误导用户，也保持扫描器
+                # 继续运行等待下一张二维码。_last_ticket 保持不变，避免同一张失效码
+                # 被每帧重复提交；新 ticket 的二维码仍会被正常检测并提交。
+                self._qr_used_count += 1
+                gui_log(
+                    f"二维码已被使用，等待下一张二维码…（第 {self._qr_used_count} 次）",
+                    LogLevel.WARN,
+                )
+                return
             gui_log("扫码确认失败！", LogLevel.WARN)
             QMessageBox.warning(self, "提示", "扫码确认失败！")
             return
+
+        # 拿到有效 passport 二维码，重置「已被使用」计数
+        self._qr_used_count = 0
 
         # 停止扫描（与 C++ 检测到后即 stop() 一致）
         if self.is_screen_scanning:
@@ -1022,9 +1152,7 @@ class MainWindow(QMainWindow):
             main_log(f"选中账号: {self.selected_account.name}, uid={uid}, server={server_type}, game={self.selected_account.game_type}")
             # 填充该账号上次使用的直播间ID，没有则保留当前平台已设置的ID（避免清空覆盖）
             if self.selected_account.last_room_id:
-                self.room_id_edit.blockSignals(True)
-                self.room_id_edit.setText(self.selected_account.last_room_id)
-                self.room_id_edit.blockSignals(False)
+                self._set_room_text_quietly(self.selected_account.last_room_id)
         
         # 更新菜单栏"默认账号"按钮文字
         self._update_default_action_text()
@@ -1423,15 +1551,28 @@ class MainWindow(QMainWindow):
     
     def start_stream_scan(self):
         """开始直播流扫描"""
-        room_id = self.room_id_edit.text().strip()
-
-        if not room_id:
+        raw_input = self.room_id_edit.currentText().strip()
+        if not raw_input:
             gui_log("请输入直播间ID", LogLevel.WARN)
             QMessageBox.warning(self, "输入错误", "请输入直播间ID")
             return
 
+        # 平台自动识别 + 房间号归一化（防止未失焦就点扫描）
+        detected = detect_live_platform(raw_input)
+        platform = detected if detected is not None else LivePlatform(self.platform_combo.currentIndex())
+        room_id = normalize_room_input(raw_input, platform)
+        if not room_id:
+            gui_log("无法解析直播间ID，请检查输入", LogLevel.WARN)
+            QMessageBox.warning(self, "输入错误", "无法解析直播间ID，请检查输入")
+            return
+        # 同步回 UI 与配置（含历史）
+        self.platform_combo.blockSignals(True)
+        self.platform_combo.setCurrentIndex(int(platform))
+        self.platform_combo.blockSignals(False)
+        self._set_room_text_quietly(room_id)
+        self._save_room_id(room_id)
+
         # 获取直播流URL
-        platform = LivePlatform(self.platform_combo.currentIndex())
         live_info = get_live_info(platform, room_id)
 
         if live_info.status == LiveStreamStatus.Absent:
@@ -1517,7 +1658,38 @@ class MainWindow(QMainWindow):
             self.start_stream_scan()
     
     # ========== 菜单操作 ==========
-    
+
+    def show_room_manager(self):
+        """打开直播间管理界面"""
+        dialog = RoomManagerDialog(self.config, self)
+        # 关闭后从配置重新加载（不用 keep_current，否则删除全部后输入框残留旧房间号）
+        dialog.finished.connect(lambda: self._reload_room_history(self.platform_combo.currentIndex(), keep_current=False))
+        dialog.exec()
+
+    def refresh_room_status_async(self):
+        """后台批量刷新直播间开播状态（最多 20 个），完成后更新下拉状态灯"""
+        if self._room_status_thread and self._room_status_thread.isRunning():
+            return
+        targets: List[Tuple[int, str]] = []
+        for p in (0, 1):
+            for rid in self.config.config.get_room_history(p):
+                targets.append((p, rid))
+        if not targets:
+            return
+        self._room_status_thread = QThread(self)
+        self._room_status_worker = StatusCheckWorker(targets[:20])
+        self._room_status_worker.moveToThread(self._room_status_thread)
+        self._room_status_thread.started.connect(self._room_status_worker.run)
+        self._room_status_worker.finished.connect(self._on_room_status_finished)
+        self._room_status_worker.finished.connect(self._room_status_thread.quit)
+        self._room_status_thread.finished.connect(self._room_status_thread.deleteLater)
+        self._room_status_thread.start()
+
+    def _on_room_status_finished(self, results: dict):
+        for key, detail in results.items():
+            self.config.update_room_detail_by_key(key, detail)
+        self._reload_room_history(self.platform_combo.currentIndex(), keep_current=True)
+
     def show_add_account_dialog(self):
         """显示添加账号对话框"""
         dialog = LoginWindow(self)
