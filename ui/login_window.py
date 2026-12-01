@@ -17,7 +17,7 @@ from io import BytesIO
 from PyQt6.QtWidgets import (
     QDialog, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget,
     QLabel, QLineEdit, QPushButton, QMessageBox,
-    QCheckBox
+    QCheckBox, QToolButton
 )
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QThread, QObject
 
@@ -25,6 +25,7 @@ from api import MhyApi, ServerType, GameType, LoginQRCodeState, BSGameSDK, SMS_T
 from core.config import Account
 from core.logger import qr_log, gui_log, error, LogLevel
 from ui.geetest_verify import verify_geetest, build_aigis_header
+from ui import theme
 from PyQt6.QtGui import QPixmap, QImage, QFont, QCursor
 
 
@@ -99,6 +100,7 @@ class LoginWindow(QDialog):
 
         self.qr_check_thread: QThread = None
         self.qr_check_worker: QRCodeCheckWorker = None
+        self._retired_qr_threads: list[QThread] = []  # 旧线程必须持强引用，否则 GC 会在它还在跑时析构
         self.qr_fetch_thread: threading.Thread = None  # 用于跟踪获取二维码的线程
         self._qr_fetching = False  # 防止并发 fetch
         self.current_ticket = ""
@@ -166,6 +168,12 @@ class LoginWindow(QDialog):
         # 连接信号
         self.tabs.currentChanged.connect(self.on_tab_changed)
 
+        # 去掉点击后残留的黑色虚线焦点框（标签页尤其明显）
+        for cls in (QPushButton, QToolButton, QCheckBox):
+            for widget in self.findChildren(cls):
+                widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.tabs.tabBar().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
     def create_sms_tab(self) -> QWidget:
         """创建短信登录页面"""
         widget = QWidget()
@@ -178,11 +186,11 @@ class LoginWindow(QDialog):
         self.sms_phone = QLineEdit()
         self.sms_phone.setPlaceholderText("请输入手机号码")
         self.sms_phone.setFixedHeight(45)
-        self.sms_phone.setFont(QFont("", 13))
+        self.sms_phone.setFont(theme.app_font(13))
         phone_layout.addWidget(self.sms_phone)
 
-        self.sms_send_btn = QPushButton("发送")
-        self.sms_send_btn.setFixedSize(60, 45)
+        self.sms_send_btn = QPushButton("发送验证码")
+        self.sms_send_btn.setFixedSize(120, 45)
         self.sms_send_btn.setEnabled(False)
         phone_layout.addWidget(self.sms_send_btn)
         layout.addLayout(phone_layout)
@@ -191,8 +199,14 @@ class LoginWindow(QDialog):
         self.sms_code = QLineEdit()
         self.sms_code.setPlaceholderText("请输入验证码")
         self.sms_code.setFixedHeight(45)
-        self.sms_code.setFont(QFont("", 13))
+        self.sms_code.setFont(theme.app_font(13))
         layout.addWidget(self.sms_code)
+
+        # 内联提示：发送成功/倒计时等轻量反馈，不打断输入
+        self.sms_hint = QLabel("")
+        self.sms_hint.setFont(theme.app_font(theme.FS_LABEL))
+        self.sms_hint.setStyleSheet(f"color: {theme.TEXT_MUTED};")
+        layout.addWidget(self.sms_hint)
 
         # 按钮
         btn_layout = QHBoxLayout()
@@ -227,7 +241,7 @@ class LoginWindow(QDialog):
 
         # 提示
         self.qr_prompt = QLabel("打开米游社APP，扫一扫登录")
-        self.qr_prompt.setFont(QFont("", 14))
+        self.qr_prompt.setFont(theme.app_font(14))
         self.qr_prompt.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self.qr_prompt)
 
@@ -235,7 +249,10 @@ class LoginWindow(QDialog):
         self.qr_label = QLabel()
         self.qr_label.setFixedSize(250, 250)
         self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.qr_label.setStyleSheet("border: 2px solid #ccc; background: white;")
+        self.qr_label.setStyleSheet(
+            f"border: 1px solid {theme.BORDER_STRONG}; background: {theme.SURFACE}; "
+            "border-radius: 8px;"
+        )
         self.qr_label.setText("点击下方按钮刷新二维码")
         qr_hlayout = QHBoxLayout()
         qr_hlayout.addStretch()
@@ -255,7 +272,7 @@ class LoginWindow(QDialog):
         # 刷新提示
         self.qr_tip = QLabel("二维码有效期约5分钟")
         self.qr_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.qr_tip.setStyleSheet("color: #888;")
+        self.qr_tip.setStyleSheet(f"color: {theme.TEXT_SUBTLE};")
         tip_hlayout = QHBoxLayout()
         tip_hlayout.addStretch()
         tip_hlayout.addWidget(self.qr_tip)
@@ -266,7 +283,7 @@ class LoginWindow(QDialog):
 
         # 信号连接
         self.qr_refresh_btn.clicked.connect(self.on_qr_refresh)
-        self.tabs.currentChanged.connect(self.on_qr_tab_shown)
+        # currentChanged 已在 init_ui 连到 on_tab_changed，这里再连一次会重复拉取二维码
 
         return widget
 
@@ -279,14 +296,14 @@ class LoginWindow(QDialog):
         # 说明
         info_label = QLabel("请粘贴包含SToken的Cookie\n（需包含 stuid, stoken, mid 字段）")
         info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        info_label.setStyleSheet("color: #666; padding: 10px;")
+        info_label.setStyleSheet(f"color: {theme.TEXT_MUTED}; padding: 10px;")
         layout.addWidget(info_label)
 
         # Cookie输入
         self.cookie_input = QLineEdit()
         self.cookie_input.setPlaceholderText("在这里粘贴Cookie...")
         self.cookie_input.setFixedHeight(50)
-        self.cookie_input.setFont(QFont("", 12))
+        self.cookie_input.setFont(theme.app_font(12))
         layout.addWidget(self.cookie_input)
 
         # 按钮
@@ -369,11 +386,6 @@ class LoginWindow(QDialog):
         if index == 1:  # 扫码登录
             self.on_qr_refresh()
 
-    def on_qr_tab_shown(self, index: int):
-        """扫码标签页显示"""
-        if index == 1:
-            self.on_qr_refresh()
-
     def on_sms_phone_changed(self, text: str):
         """手机号输入变化"""
         self.sms_send_btn.setEnabled(len(text) >= 11)
@@ -402,11 +414,12 @@ class LoginWindow(QDialog):
             self.sms_action_type = message  # message 即 action_type
             self.remaining_seconds = 60
             self.sms_confirm_btn.setEnabled(True)
-            self.sms_send_btn.setText("发送")
+            self.sms_send_btn.setText("发送验证码")
             self.sms_send_btn.setEnabled(True)
             self.update_sms_timer()
             gui_log("验证码已发送")
-            QMessageBox.information(self, "提示", "验证码已发送")
+            self.sms_hint.setText("验证码已发送，请查收短信")
+            self.sms_hint.setStyleSheet(f"color: {theme.SUCCESS};")
             return
 
         if retcode == -3101 and geetest:
@@ -415,7 +428,7 @@ class LoginWindow(QDialog):
             return
 
         # 其余错误：恢复按钮并提示
-        self.sms_send_btn.setText("发送")
+        self.sms_send_btn.setText("发送验证码")
         self.sms_send_btn.setEnabled(True)
         if retcode == SMS_TRANSPORT_ERROR:
             gui_log(f"短信发送结果未知: {message}", LogLevel.WARN)
@@ -438,7 +451,7 @@ class LoginWindow(QDialog):
         challenge = geetest.get("challenge", "")
         if not gt:
             QMessageBox.warning(self, "错误", "人机验证参数缺失，请稍后重试。")
-            self.sms_send_btn.setText("发送")
+            self.sms_send_btn.setText("发送验证码")
             self.sms_send_btn.setEnabled(True)
             return
 
@@ -449,7 +462,7 @@ class LoginWindow(QDialog):
             session_id=geetest.get("session_id", ""),
         )
         if not success or not geetest_result:
-            self.sms_send_btn.setText("发送")
+            self.sms_send_btn.setText("发送验证码")
             self.sms_send_btn.setEnabled(True)
             QMessageBox.warning(self, "提示", "人机验证未完成，请重试或使用扫码登录。")
             return
@@ -462,7 +475,7 @@ class LoginWindow(QDialog):
                 self.sms_phone.text().strip(), aigis)
             self.sms_send_result.emit(retcode, message, geetest2)
 
-        self.sms_send_btn.setText("验证通过，重新发送...")
+        self.sms_send_btn.setText("重新发送...")
         threading.Thread(target=do_resend, daemon=True).start()
 
     def update_sms_timer(self):
@@ -472,8 +485,11 @@ class LoginWindow(QDialog):
             self.remaining_seconds -= 1
             QTimer.singleShot(1000, self.update_sms_timer)
         else:
-            self.sms_send_btn.setText("发送")
+            self.sms_send_btn.setText("发送验证码")
             self.sms_send_btn.setEnabled(True)
+            if self.sms_hint.text():
+                self.sms_hint.setText("")
+                self.sms_hint.setStyleSheet(f"color: {theme.TEXT_MUTED};")
 
     def on_sms_confirm(self):
         """短信登录确认"""
@@ -566,28 +582,30 @@ class LoginWindow(QDialog):
         self.qr_label.setText(f"错误: {error[:20]}\n点击刷新")
 
     def _cleanup_qr_thread(self):
-        """清理二维码检查线程"""
-        # 先停止 worker，防止新的检查循环
+        """清理二维码检查线程（不阻塞 GUI）"""
         if self.qr_check_worker:
             self.qr_check_worker.stop_check()
+            try:
+                self.qr_check_worker.state_changed.disconnect(self.on_qr_state_changed)
+            except (TypeError, RuntimeError):
+                pass
 
-        # 保存线程引用
         thread = self.qr_check_thread
         self.qr_check_worker = None
         self.qr_check_thread = None
 
-        # 等待线程结束
         if thread is not None:
-            if thread.isRunning():
-                thread.quit()
-                # worker 可能在 time.sleep() 中，需要等待才能响应 quit
-                if not thread.wait(3000):
-                    # 3秒后仍未结束，强制终止
-                    thread.terminate()
-                    thread.wait(1000)
-            # 线程完全停止后再调度删除，避免 Destroyed while still running
-            if not thread.isRunning():
-                thread.deleteLater()
+            # worker 里的 time.sleep 不响应 quit()，wait() 会卡住主线程最多 3 秒；
+            # 改成线程自己跑完后释放。期间必须用窗口持有的列表保持强引用，
+            # 否则 QThread 的 Python 包装对象被 GC 时线程还在跑 → C++ 析构闪退。
+            def _release(t=thread):
+                if t in self._retired_qr_threads:
+                    self._retired_qr_threads.remove(t)
+                t.deleteLater()
+
+            self._retired_qr_threads.append(thread)
+            thread.finished.connect(_release)
+            thread.quit()
 
     def generate_qr_image(self, url: str):
         """生成二维码图片"""
@@ -701,7 +719,9 @@ class LoginWindow(QDialog):
         # 更新提示文字
         self.qr_prompt.setText("二维码已过期\n点击刷新二维码")
         # 设置样式为警告色（与 C++ 按钮文案一致）
-        self.qr_prompt.setStyleSheet("color: #e53935; font-size: 14px;")
+        self.qr_prompt.setStyleSheet(
+            f"color: {theme.DANGER}; font-size: {theme.FS_TITLE}px;"
+        )
 
     def on_cookie_login(self):
         """Cookie登录"""

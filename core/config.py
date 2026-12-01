@@ -18,6 +18,9 @@ from typing import Optional, List
 from dataclasses import dataclass, asdict, field
 from .logger import config_log, error
 
+# 每个平台保留的直播间历史条数；超过下拉可见的 5 项后即可滚轮平滑浏览
+ROOM_HISTORY_LIMIT = 10
+
 
 def get_base_dir() -> Path:
     """获取程序基准目录（兼容打包后的路径）"""
@@ -129,7 +132,7 @@ class AppConfig:
     last_room_id_bilibili: str = ""
     room_history_douyin: List[str] = field(default_factory=list)
     room_history_bilibili: List[str] = field(default_factory=list)
-    room_details: dict = field(default_factory=dict)  # key="bili:123"/"douyin:xxx" → {is_live,title,uname}
+    room_details: dict = field(default_factory=dict)  # key="bili:123"/"douyin:xxx" → {is_live,title,uname,avatar}
     douyin_cookie: str = ""         # 抖音直播 Cookie 字符串（空=使用内置默认/自动刷新；扫码登录后含sessionid等）
     bilibili_cookie: str = ""      # B站直播 Cookie 字符串（空=使用自动刷新；扫码登录后含SESSDATA等登录态）
     default_account_uid: str = ""
@@ -208,8 +211,8 @@ class AppConfig:
             last_platform=data.get("last_platform", 0),
             last_room_id_douyin=last_room_douyin,
             last_room_id_bilibili=last_room_bili,
-            room_history_douyin=list(data.get("room_history_douyin", []))[:5],
-            room_history_bilibili=list(data.get("room_history_bilibili", []))[:5],
+            room_history_douyin=list(data.get("room_history_douyin", []))[:ROOM_HISTORY_LIMIT],
+            room_history_bilibili=list(data.get("room_history_bilibili", []))[:ROOM_HISTORY_LIMIT],
             room_details=dict(data.get("room_details", {})),
             douyin_cookie=(data.get("douyin_cookie", "")
                            or data.get("douyin_user_cookie", "")),  # 兼容旧版 douyin_user_cookie
@@ -258,8 +261,8 @@ class AppConfig:
             "last_platform": self.last_platform,
             "last_room_id_douyin": self.last_room_id_douyin,
             "last_room_id_bilibili": self.last_room_id_bilibili,
-            "room_history_douyin": self.room_history_douyin[:5],
-            "room_history_bilibili": self.room_history_bilibili[:5],
+            "room_history_douyin": self.room_history_douyin[:ROOM_HISTORY_LIMIT],
+            "room_history_bilibili": self.room_history_bilibili[:ROOM_HISTORY_LIMIT],
             "room_details": self.room_details,
             "log_output_mode": self.log_output_mode,
             "log_level": self.log_level,
@@ -282,12 +285,12 @@ class AppConfig:
         return self.room_history_douyin if platform == 0 else self.room_history_bilibili
 
     def add_room_history(self, platform: int, room_id: str):
-        """头插去重保存历史，最多 5 条"""
+        """头插去重保存历史，最多 ROOM_HISTORY_LIMIT 条"""
         room_id = (room_id or "").strip()
         if not room_id:
             return
         history = self.room_history_douyin if platform == 0 else self.room_history_bilibili
-        history[:] = [item for item in history if item != room_id][:4]
+        history[:] = [item for item in history if item != room_id][:ROOM_HISTORY_LIMIT - 1]
         history.insert(0, room_id)
 
 
@@ -314,11 +317,42 @@ class ConfigManager:
         config_log(f"账号配置文件: {self._accounts_file}")
         config_log(f"设置配置文件: {self._settings_file}")
         config_log(f"Cookie 配置文件: {self._cookie_file}")
+        self._backfill_history_from_details()
 
         # 首次运行时自动创建 Config 目录和 config.json（默认值）
         if not self._settings_file.exists():
             self.save_settings()
             config_log(f"已自动创建默认设置文件: {self._settings_file}")
+
+    def _backfill_history_from_details(self):
+        """room_history 为空时，从 room_details 补回曾查询成功的房间（一次性迁移）。
+
+        只在历史为空时回填；一旦用户有了自己的历史就不再重排，
+        避免每次启动都按 checked_at 打乱手动顺序。
+        """
+        changed = False
+        for platform, prefix in ((0, "douyin:"), (1, "bili:")):
+            history = (self._config.room_history_douyin if platform == 0
+                       else self._config.room_history_bilibili)
+            if history:  # 用户已有历史，不碰
+                continue
+            found = []
+            for key, detail in self._config.room_details.items():
+                if not key.startswith(prefix) or not isinstance(detail, dict):
+                    continue
+                room_id = key[len(prefix):]
+                # 只认真实房间号 + 查询成功的；日志脏 key / 失败查询不进历史
+                if not room_id.isdigit() or not detail.get("ok"):
+                    continue
+                found.append((str(detail.get("checked_at", "")), room_id))
+            found.sort(reverse=True)  # 最近查询的排前面
+            ids = [rid for _, rid in found][:ROOM_HISTORY_LIMIT]
+            if ids:
+                history[:] = ids
+                changed = True
+        if changed:
+            self.save_settings()
+            config_log("已从房间详情缓存补回历史记录")
 
     def _load_config(self) -> AppConfig:
         """加载配置：settings 从 config.json 读取（兼容旧版从 userinfo.json 回退），

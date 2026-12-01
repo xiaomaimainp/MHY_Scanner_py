@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
     QPlainTextEdit, QPushButton, QMessageBox,
     QMenuBar, QStatusBar, QMenu, QWidget,
     QFontComboBox, QSpinBox, QCheckBox,
-    QGroupBox, QLabel, QFrame, QDialogButtonBox,
+    QGroupBox, QLabel, QDialogButtonBox,
     QTextEdit,
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QRect, QSize
@@ -22,6 +22,7 @@ from PyQt6.QtGui import (
 )
 from core.logger import gui_log, LogLevel
 from core.config import ConfigManager
+from ui import theme
 
 
 class LineNumberArea(QWidget):
@@ -95,7 +96,7 @@ class ChineseTextEdit(QPlainTextEdit):
         if not self._show_line_numbers:
             return
         painter = QPainter(self._line_number_area)
-        painter.fillRect(event.rect(), QColor("#F0F0F0"))
+        painter.fillRect(event.rect(), QColor(theme.SURFACE_SUBTLE))
 
         block = self.firstVisibleBlock()
         block_number = block.blockNumber()
@@ -107,9 +108,9 @@ class ChineseTextEdit(QPlainTextEdit):
             if block.isVisible() and bottom >= event.rect().top():
                 number = str(block_number + 1)
                 if block_number == current_block:
-                    painter.setPen(QColor("#000000"))
+                    painter.setPen(QColor(theme.TEXT))
                 else:
-                    painter.setPen(QColor("#999999"))
+                    painter.setPen(QColor(theme.TEXT_SUBTLE))
                 painter.drawText(
                     0, top,
                     self._line_number_area.width() - 4,
@@ -129,7 +130,7 @@ class ChineseTextEdit(QPlainTextEdit):
 
         if self._show_line_numbers:
             selection = QTextEdit.ExtraSelection()
-            selection.format.setBackground(QColor("#E8F0FE"))
+            selection.format.setBackground(QColor(theme.ACCENT_SOFT))
             selection.cursor = self.textCursor()
             selection.cursor.clearSelection()
             extra_selections.append(selection)
@@ -280,8 +281,8 @@ class FontSettingsDialog(QDialog):
         preview_group.setLayout(pv_layout)
 
         self.preview_label = QLabel("ABCabc 你好世界 0123456789")
+        self.preview_label.setObjectName("previewBox")
         self.preview_label.setMinimumHeight(50)
-        self.preview_label.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Sunken)
         self.preview_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._update_preview()
         pv_layout.addWidget(self.preview_label)
@@ -292,6 +293,8 @@ class FontSettingsDialog(QDialog):
         btn_box = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
         )
+        btn_box.button(QDialogButtonBox.StandardButton.Ok).setText("确定")
+        btn_box.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         btn_box.accepted.connect(self._on_accept)
         btn_box.rejected.connect(self.reject)
         layout.addWidget(btn_box)
@@ -330,9 +333,9 @@ class ConfigEditor(QDialog):
         self._config_dir = base_dir / "Config"
         self._modified_flags: dict[str, bool] = {}  # tab_index -> modified
         self._file_paths: list[Path] = []  # 每个 tab 对应的文件路径
-        # 中英文独立字体
-        self._english_family = "Consolas"
-        self._chinese_family = "Microsoft YaHei"
+        # 中英文独立字体（复用主题令牌）
+        self._english_family = theme.FONT_FAMILY_NUM
+        self._chinese_family = theme.FONT_FAMILY
         self._font_size = 11
         self._font_bold = False
         self._font_italic = False
@@ -372,6 +375,11 @@ class ConfigEditor(QDialog):
         btn_layout.setContentsMargins(6, 6, 6, 6)
         btn_layout.addStretch()
 
+        self.btn_format = QPushButton("美化输出")
+        self.btn_format.setToolTip("把当前 JSON 按 4 空格缩进重新排版")
+        self.btn_format.clicked.connect(self.format_current)
+        btn_layout.addWidget(self.btn_format)
+
         self.btn_save = QPushButton("保存 (Ctrl+S)")
         self.btn_save.clicked.connect(self.save_current)
         self.btn_save.setEnabled(len(self._file_paths) > 0)
@@ -395,7 +403,7 @@ class ConfigEditor(QDialog):
             return
 
         json_files = sorted(self._config_dir.glob("*.json"))
-        # 排除程序自身的配置，避免误改
+        # 排除程序自身配置，避免误改字段导致程序异常
         json_files = [f for f in json_files if f.name != "config.json"]
         if not json_files:
             self._add_empty_tab("（Config 目录下没有 json 文件）")
@@ -679,6 +687,22 @@ class ConfigEditor(QDialog):
                 self._zoom_reset()
                 return
         super().keyPressEvent(event)
+
+    def format_current(self):
+        """美化输出：把当前 JSON 按 4 空格缩进排版"""
+        idx = self.tab_widget.currentIndex()
+        editor = self.tab_widget.widget(idx) if idx >= 0 else None
+        if editor is None:
+            return
+        text = editor.toPlainText()
+        try:
+            pretty = json.dumps(json.loads(text), ensure_ascii=False, indent=4)
+        except (json.JSONDecodeError, ValueError):
+            self._status_bar.showMessage("当前内容不是合法 JSON，无法美化", 3000)
+            return
+        if pretty != text:
+            editor.setPlainText(pretty)
+        self._status_bar.showMessage("已美化输出", 3000)
 
     def save_current(self):
         """保存当前选项卡"""

@@ -5,6 +5,7 @@
 import json
 import re
 import traceback
+from datetime import datetime
 import requests
 from enum import IntEnum
 from typing import Tuple, Dict, Any, Optional
@@ -1493,12 +1494,17 @@ def get_stream_url_for_ffmpeg(platform: LivePlatform, room_id: str) -> Tuple[Liv
 
 def fetch_room_detail(platform: LivePlatform, room_id: str) -> Dict[str, Any]:
     """
-    轻量查询直播间详情（供历史下拉的状态灯/管理界面使用），不取流地址。
-    Returns: {"is_live": bool, "title": str, "uname": str, "status": int}
+    轻量查询直播间详情（供历史下拉的状态灯/主播信息展示使用），不取流地址。
+    Returns: {"is_live": bool, "title": str, "uname": str, "status": int,
+              "avatar": str, "ok": bool, "checked_at": str}
     """
-    result: Dict[str, Any] = {"is_live": False, "title": "", "uname": "", "status": 0}
+    result: Dict[str, Any] = {
+        "is_live": False, "title": "", "uname": "", "status": 0,
+        "avatar": "", "ok": False, "checked_at": "",
+    }
     if not room_id:
         return result
+    queried = False
     try:
         if platform == LivePlatform.BiliBili:
             resp = requests.get(
@@ -1511,6 +1517,7 @@ def fetch_room_detail(platform: LivePlatform, room_id: str) -> Dict[str, Any]:
                 timeout=8,
             )
             data = (resp.json() or {}).get("data") or {}
+            queried = bool(data)
             live_status = int(data.get("live_status", 0))
             result["is_live"] = live_status == 1
             result["title"] = data.get("title", "") or ""
@@ -1526,6 +1533,8 @@ def fetch_room_detail(platform: LivePlatform, room_id: str) -> Dict[str, Any]:
                 anchor_data = (anchor_resp.json() or {}).get("data") or {}
                 info = anchor_data.get("info") or {}
                 result["uname"] = info.get("uname", "") or ""
+                face = info.get("face", "") or ""
+                result["avatar"] = ("https:" + face if face.startswith("//") else face)
             except Exception:
                 pass
         elif platform == LivePlatform.Douyin:
@@ -1540,13 +1549,33 @@ def fetch_room_detail(platform: LivePlatform, room_id: str) -> Dict[str, Any]:
                 },
                 timeout=8,
             )
-            data = (resp.json() or {}).get("data") or {}
-            room = (data.get("room") or {}) if isinstance(data, dict) else {}
-            status = room.get("status", 0)
-            result["is_live"] = status == 2
+            payload = (resp.json() or {}).get("data") or {}
+            room = payload.get("room")
+            if not isinstance(room, dict) or not room:
+                raw = payload.get("data")
+                if isinstance(raw, list) and raw:
+                    room = raw[0] if isinstance(raw[0], dict) else {}
+                elif isinstance(raw, dict):
+                    room = raw
+                else:
+                    room = {}
+            queried = bool(room)
+            status = room.get("status", payload.get("room_status", 0))
+            result["is_live"] = int(status or 0) == 2
             result["title"] = room.get("title", "") or ""
-            result["uname"] = ((room.get("owner") or {}).get("nickname", "")) or ""
-            result["status"] = status
+            owner = room.get("owner") or payload.get("user") or {}
+            result["uname"] = owner.get("nickname", "") or ""
+            avatar_urls = (owner.get("avatar_thumb") or {}).get("url_list") or []
+            if not avatar_urls:
+                avatar_urls = (owner.get("avatar_larger") or {}).get("url_list") or []
+            if avatar_urls:
+                avatar = str(avatar_urls[0])
+                result["avatar"] = "https:" + avatar if avatar.startswith("//") else avatar
+            result["status"] = int(status or 0)
+
+        if queried:
+            result["ok"] = True
+            result["checked_at"] = datetime.now().isoformat(timespec="seconds")
     except Exception as e:
         bili_log(f"查询直播间状态失败(platform={platform.name}, id={room_id}): {e}", LogLevel.DEBUG)
     return result

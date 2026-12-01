@@ -37,6 +37,8 @@ _SENSITIVE_KEYS = (
     "stoken_v2", "stoken", "ltoken_v2", "ltoken",
     "cookie_token_v2", "cookie_token", "login_ticket",
     "mid", "account_id", "ltuid",
+    "sessionid", "sessionid_ss", "passport_csrf_token",
+    "SESSDATA", "bili_jct", "DedeUserID", "sid_guard", "sid_tt",
 )
 _COOKIE_RE = re.compile(
     r"((?:%s)\s*=\s*)([^;\s\"',}\]]+)" % "|".join(_SENSITIVE_KEYS), re.IGNORECASE)

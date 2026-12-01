@@ -21,6 +21,7 @@ from typing import Optional, Tuple
 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QLabel, QMessageBox
 from PyQt6.QtCore import Qt, QUrl
 from core.logger import geetest_log, error, LogLevel
+from ui import theme
 
 
 def _log(msg: str, level: int = LogLevel.INFO):
@@ -50,7 +51,7 @@ GEETEST_HTML = """
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <style>
-  html, body { margin: 0; padding: 0; background: #f5f6f8; }
+  html, body { margin: 0; padding: 0; background: __BG__; }
   #captcha { display: flex; align-items: center; justify-content: center; min-height: 100vh; }
 </style>
 </head>
@@ -277,7 +278,8 @@ class GeeTestVerifyDialog(QDialog):
         html = (GEETEST_HTML
                 .replace("__SCRIPT__", script)
                 .replace("__V4__", "true" if self.use_v4 else "false")
-                .replace("__CONFIG__", config_json))
+                .replace("__CONFIG__", config_json)
+                .replace("__BG__", theme.BG))
 
         _log(f"加载极验页面: use_v4={self.use_v4}, script={script}", LogLevel.DEBUG)
         self._webview.setHtml(html, QUrl("https://geetest.localhost/"))

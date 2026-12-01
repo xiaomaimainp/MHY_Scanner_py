@@ -8,7 +8,7 @@
 - 原始项目 [DSVVA/MHY_Scanner](https://github.com/DSVVA/MHY_Scanner)（原 `Theresa-0328/MHY_Scanner`）
 - 本仓库 fork 自 `MR-LIYA/MHY_Scanner`（GitHub 原仓库已 404；现可在 [GitCode 镜像](https://gitcode.com/MR-LIYA/MHY_Scanner) 查看）
 
-- **当前版本**：`2026.11.29`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
+- **当前版本**：`2026.12.02`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
 - **项目主页**：<https://github.com/xiaomaimainp/MHY_Scanner_py>
 
 > 自用分支，**不做自动更新**：菜单「设置 → 打开项目主页」直接跳转仓库页面，不下载、不安装安装包。
@@ -177,8 +177,8 @@ pip install curl_cffi
 | `last_platform` | int | `0` | 上次使用的直播平台 |
 | `last_room_id_douyin` | string | `""` | 抖音上次使用的直播间号 |
 | `last_room_id_bilibili` | string | `""` | B站上次使用的直播间号 |
-| `room_history_douyin` | list | `[]` | 抖音直播间历史（最多 5 条） |
-| `room_history_bilibili` | list | `[]` | B站直播间历史（最多 5 条） |
+| `room_history_douyin` | list | `[]` | 抖音直播间历史（最多 10 条） |
+| `room_history_bilibili` | list | `[]` | B站直播间历史（最多 10 条） |
 | `room_details` | object | `{}` | 房间状态缓存（key 如 `bili:123` → 开播状态/标题/主播） |
 | `log_output_mode` | string | `"console"` / `"file"` | 日志输出模式 |
 | `log_level` | int | `0` / `2` | 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR |
@@ -312,6 +312,14 @@ pyinstaller --onefile --windowed \
 ## 更新日志
 
 > 版本号即更新日期，按改动当天填写；无迭代版本号。
+
+### 2026.12.02
+
+- **UI 剥离/回退（保留功能）**：去掉全局 QSS 接入、自绘标题栏/缩放手柄与 `MBox` 样式层，恢复系统原生窗口与 `QMessageBox`；`ui/theme.py` 仅保留字体令牌/图标/圆角头像等基础能力（`build_qss()` 保留未接入）。主窗口回退旧版尺寸/间距/普通按钮/表格样式，账号表头与选中态恢复旧视觉；下拉仍保留头像、三态状态、标题、删除键等信息展示。
+- **直播间交互与详情修复**：`RoomCombo` 文本区点击可展开历史；空历史提示；房间详情保存后立即刷新历史；切平台先递增 `_room_info_token`，避免旧平台在途结果刷错当前界面；删除键直删、右键不误删；下拉删除键按下态对齐修正。
+- **抖音详情解析修复**：`scanner/livestream.py` 的 `fetch_room_detail` 兼容 `data.room` / `data.data[0]` / `data.data` 及 `owner/user` 回退，修复部分抖音房间查不到主播/标题/头像的问题（如 `764834816589` 实测可查）。
+- **状态刷新与性能**：`StatusCheckWorker` 改为 4 线程并行批量刷新，stop 后不 emit（单个在途 HTTP 请求仍无法硬中断）；`round_pixmap` 增加 `(cacheKey,size,radius)` 小缓存，减轻下拉/头像重绘开销。
+- **清理与配置**：删除未使用的 `ui/add_account_dialog.py`，清理 `_pill`、未用导入、隐藏 `room_info_label` 残留更新、`room_avatars/get_room_avatar/update_room_avatar` 死代码路径；`room_history` 上限 5→10（`core/config.py`）；`utils/update.py` 版本号更新为 `2026.12.02`。
 
 ### 2026-11-29
 
