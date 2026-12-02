@@ -20,7 +20,7 @@ from PyQt6.QtGui import (
     QFont, QAction, QTextCursor, QPainter, QColor,
     QTextCharFormat, QTextOption,
 )
-from core.logger import gui_log, LogLevel
+from core.logger import gui_log, config_editor_log, LogLevel
 from core.config import ConfigManager
 from ui import theme
 
@@ -403,12 +403,12 @@ class ConfigEditor(QDialog):
             return
 
         json_files = sorted(self._config_dir.glob("*.json"))
-        # 排除程序自身配置，避免误改字段导致程序异常
-        json_files = [f for f in json_files if f.name != "config.json"]
         if not json_files:
             self._add_empty_tab("（Config 目录下没有 json 文件）")
             return
 
+        config_editor_log(f"加载 {len(json_files)} 个 json: "
+                          f"{', '.join(p.name for p in json_files)}", LogLevel.DEBUG)
         for fp in json_files:
             self._add_file_tab(fp)
 

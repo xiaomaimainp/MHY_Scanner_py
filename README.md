@@ -11,7 +11,7 @@
 - **当前版本**：`2026.12.02`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
 - **项目主页**：<https://github.com/xiaomaimainp/MHY_Scanner_py>
 
-> 自用分支，**不做自动更新**：菜单「设置 → 打开项目主页」直接跳转仓库页面，不下载、不安装安装包。
+> 自用分支，**不做自动更新**：「帮助 → 项目主页」直接跳转仓库页面，不下载、不安装安装包；「设置 → 我的平台账号」查看抖音/B站自己的头像、用户ID与编号。
 > 版本号按更新日期命名（`YYYY.MM.DD`），与原 fork 的 `1.0.x` 迭代号区分；每次改动代码即改为当天日期。
 
 首次运行需等待片刻以生成配置文件。
@@ -24,15 +24,16 @@
 - **短信登录**：手机号 + 验证码登录，触发风控时自动弹出极验 v4 滑块
 - **Cookie 登录**：粘贴 SToken Cookie 直接登录（`stuid` + `stoken` + `mid`）
 - **B站崩坏3登录**：BiliBili 服账号密码登录
-- **Cookie 刷新**：抖音 / B站 Cookie 刷新（设置 → 刷新Cookie）
+- **Cookie 刷新**：抖音 / B站 Cookie 刷新（设置 → 刷新Cookie），打开窗口或切换平台即自动生成二维码，另支持手动导入 Cookie
+- **我的平台账号**：查看抖音 / B站自己的头像、用户ID与编号（设置 → 我的平台账号）
 - **屏幕扫描**：监视屏幕中出现的游戏内二维码，一键确认登录
 - **直播流扫描**：从 B站 / 抖音直播间实时检测二维码并自动登录；输入框支持**粘贴完整链接/分享文案自动识别平台并提取房间号**（`b23.tv` / `v.douyin.com` 短链自动跟随跳转）
-- **直播间管理**：历史直播间下拉带**开播/未开播状态灯**（启动时后台查询），菜单「直播间管理 → 管理直播间…」可增删改、刷新状态
+- **直播间历史**：历史直播间下拉显示头像、开播/未开播/未查询状态、标题与主播名；支持点击文本区展开、删除键移除历史，启动时后台刷新状态
 - **二维码已用容错**：服务端返回 `-107 二维码已被使用` 时不再弹错误框、不停扫描，自动等待下一张二维码
 - **多账号管理**：多账号存储、默认账号标记、服务器与备注编辑
 - **四种游戏**：崩坏3、原神、星穹铁道、绝区零
 - **双服务器**：官服 + BiliBili 服（崩坏3）
-- **开关项**：自动二次确认（默认开）、登录后自动退出（默认关）、窗口置顶（默认开）、监视直播间时联动监视屏幕（默认关）
+- **开关项**：自动二次确认（默认开）、登录后自动退出（默认关）、窗口置顶（默认关，仅当前会话、不持久化）、监视直播间时联动监视屏幕（默认关）
 - **内置配置编辑器**：JSON 语法高亮、行号、智能缩进、缩放
 
 ---
@@ -78,7 +79,7 @@ ffmpeg -version
 **3. 运行测试**：
 
 - 再次执行 `ffmpeg -version` 确认安装成功；
-- 在程序中「监视直播间」选择一个**正在直播**的 B站 / 抖音 房间，状态栏出现"正在连接直播流…"且**不**报"无法打开直播流"，即代表 ffmpeg 拉流正常；
+- 在程序中点「监视直播间」并输入一个**正在直播**的 B站 / 抖音 房间，状态栏出现"正在监视直播间 ..."且**不**报"无法获取直播流"，即代表 ffmpeg 拉流正常；
 - 若未安装 ffmpeg，程序会回退 `cv2.VideoCapture`，但 B站流因缺少 `Referer/Origin` 头会返回 403，抖音等场景也更易失败，故**直播流扫描务必安装 ffmpeg**。
 
 ---
@@ -92,15 +93,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-**可选依赖**：
-
-- `curl_cffi`：模拟真实 TLS 指纹，绕过 WAF `-3503` 风控，提高扫码轮询成功率（未装则自动回退 `requests`，功能不受影响）
-
-```bash
-pip install curl_cffi
-```
-
-> `PyQt6-WebEngine` 已包含在 `requirements.txt` 中（极验滑块与 Cookie 刷新必需），无需单独安装。
+> `curl_cffi`（模拟真实 TLS 指纹、绕过 WAF `-3503`）与 `PyQt6-WebEngine`（极验滑块、抖音 Cookie 刷新必需）都已包含在 `requirements.txt` 中，无需单独安装。代码在缺少 `curl_cffi` 时会自动回退 `requests`。
 
 ---
 
@@ -133,22 +126,17 @@ pip install curl_cffi
 ### 屏幕 / 直播流扫描
 
 1. 「直播平台」选择 BiliBili 或抖音；「直播间」可直接粘贴完整链接或分享文案（如 `https://live.bilibili.com/23808550`），程序**自动识别平台并提取房间号**，也可纯手动填 ID
-2. 点击「开始监视」（若直播间为空则扫描屏幕）
+2. 点击「监视直播间」开始直播流扫描（直播间为空会提示输入）；点击「监视屏幕」则监视屏幕中出现的游戏内二维码，无需填房间号
 3. 游戏内打开扫码登录界面，程序自动检测并确认
-4. 历史下拉每项带绿/红灯显示开播状态（启动时后台查询，可在「直播间管理」手动刷新）
+4. 历史下拉每项带绿/红/黄灯显示开播/未开播/未查询状态（启动时后台查询；点输入框右侧 ↻ 可手动重查该房间）
 
 > 直播流二维码可能被其他账号扫过，此时服务端返回 `-107 二维码已被使用`。程序会提示"等待下一张二维码"并继续扫描，不弹错误框、不中断，等画面上出现新二维码即可。
 
-### 直播间管理
+### 直播间历史
 
-菜单「直播间管理 → 管理直播间…」打开管理窗口：
-
-| 操作 | 说明 |
-| ------ | ------ |
-| 添加 | 输入房间号或完整链接，平台选「自动识别」即可；自动提取房间号并加入历史 |
-| 刷新状态 | 后台批量查询各直播间开播状态，更新绿/红灯、标题、主播 |
-| 设为当前直播间 | 将选中项设为当前使用的直播间 |
-| 删除选中 | 从历史和详情缓存中移除，同时清理各账号对该房间的引用 |
+- 输入房间号或完整链接后回车/失焦，会自动归一化并加入当前平台历史（最多 10 条）
+- 下拉项显示头像、状态灯、平台标识、标题、主播名、更新时间；点击删除键可移除该历史
+- 启动时后台批量刷新历史房间状态；切换平台时会使旧平台在途详情结果失效
 
 ### 账号管理
 
@@ -173,18 +161,16 @@ pip install curl_cffi
 | `auto_exit` | bool | `false` | 登录成功后自动退出 |
 | `auto_login` | bool | `true` | 自动二次确认登录 |
 | `auto_start` | bool | `false` | 监视直播间时联动监视屏幕 |
-| `always_on_top` | bool | `true` | 窗口始终置顶 |
 | `last_platform` | int | `0` | 上次使用的直播平台 |
 | `last_room_id_douyin` | string | `""` | 抖音上次使用的直播间号 |
 | `last_room_id_bilibili` | string | `""` | B站上次使用的直播间号 |
 | `room_history_douyin` | list | `[]` | 抖音直播间历史（最多 10 条） |
 | `room_history_bilibili` | list | `[]` | B站直播间历史（最多 10 条） |
 | `room_details` | object | `{}` | 房间状态缓存（key 如 `bili:123` → 开播状态/标题/主播） |
-| `log_output_mode` | string | `"console"` / `"file"` | 日志输出模式 |
-| `log_level` | int | `0` / `2` | 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR |
-| `editor_font_cn` | string | `"Microsoft YaHei"` | 编辑器中文字体 |
-| `editor_font_en` | string | `"Consolas"` | 编辑器英文字体 |
-| `editor_font_size` | int | `12` | 编辑器字号 |
+| `platform_profiles` | object | `{}` | 自己的平台账号缓存（`douyin` / `bilibili` → 昵称、用户ID、编号、头像URL） |
+| `log_output_mode` | string | `"console"`（源码）/ `"file"`（打包） | 日志输出模式 |
+| `log_level` | int | `0`（源码）/ `2`（打包） | 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR |
+| `editor_font` | object | `{"english_family": "Consolas", "chinese_family": "Microsoft YaHei", "size": 11, "bold": false, "italic": false}` | 配置编辑器字体（可在编辑器内修改并持久化） |
 
 > 源码运行默认 `console` + `0`（DEBUG），打包后默认 `file` + `2`（WARN）。
 
@@ -202,7 +188,7 @@ pip install curl_cffi
 ## 项目结构
 
 ```text
-MHY_Scanner/
+MHY_Scanner_py/
 ├── main.py                     # 程序入口（版本号统一管理）
 ├── requirements.txt            # 依赖清单
 ├── api/
@@ -210,6 +196,7 @@ MHY_Scanner/
 │   └── bsgamesdk.py            # B站 SDK（崩坏3 B服 账号密码登录）
 ├── core/
 │   ├── config.py               # 配置管理（单例，兼容 C++ userinfo.json）
+│   ├── user_profile.py         # 自己的抖音/B站账号信息读取（头像/ID/编号）
 │   └── logger.py               # 日志系统（控制台 / 文件，多标签分类）
 ├── scanner/
 │   ├── scanner.py              # 屏幕 + 直播流二维码扫描器
@@ -217,12 +204,14 @@ MHY_Scanner/
 ├── ui/
 │   ├── main_window.py          # 主窗口（账号管理 / 扫描控制 / 菜单栏）
 │   ├── login_window.py         # 登录窗口（4 种登录方式 Tab）
-│   ├── geetest_verify.py       # 极验 v4 滑块验证对话框
+│   ├── geetest_verify.py       # 极验滑块验证对话框（v3 / v4）
 │   ├── account_manager.py      # 账号管理器
-│   ├── add_account_dialog.py   # 手动添加账号
-│   ├── room_dialog.py          # 直播间管理界面 + 状态灯 delegate + 状态查询线程
 │   ├── config_editor.py        # 内置配置编辑器
-│   └── cookie_refresh_dialog.py # Cookie 刷新（抖音/B站）
+│   ├── cookie_refresh_dialog.py # Cookie 刷新（抖音/B站，打开即出二维码）
+│   ├── profile_dialog.py       # 我的平台账号（自己的头像/ID/编号）
+│   ├── icons/                  # 平台图标资源
+│   ├── room_dialog.py          # 直播间下拉、状态 delegate + 状态查询线程
+│   └── theme.py                # 字体令牌、图标、圆角头像等基础 UI 能力
 ├── utils/update.py             # 版本信息（日期命名）+ 程序重启（无自动更新）
 ├── hooks/                      # PyInstaller 打包钩子
 ├── Config/                     # 配置文件（自动生成）
@@ -237,9 +226,8 @@ MHY_Scanner/
 pip install pyinstaller
 pyinstaller --onefile --windowed \
     --name="MHY_Scanner" \
-    --icon=icons/app.png \
     --add-data="Config;Config" \
-    --add-data="icons;icons" \
+    --add-data="ui/icons;ui/icons" \
     --hidden-import=curl_cffi \
     --hidden-import=pyzbar \
     --hidden-import=PIL \
@@ -267,13 +255,14 @@ pyinstaller --onefile --windowed \
 - 米哈游 API 有 WAF 风控（错误码 `-3503`）
 - **扫码登录**（自生成二维码）走 hoyolab Passport API，策略较宽松、轮询稳定
 - **屏幕扫描**（游戏内二维码）走 hk4e-sdk 端点，仍可能触发
-- 推荐安装 `curl_cffi` 模拟真实 TLS 指纹；轮询间隔已加 0~500ms 随机抖动
+- 已随 `requirements.txt` 安装 `curl_cffi` 模拟真实 TLS 指纹（缺失时自动回退 `requests`）；轮询间隔已加 0~500ms 随机抖动
 
 ### 日志
 
 - 位于 `log/`，单文件上限 100KB，自动滚动归档，保留 7 天
 - 源码运行输出控制台（DEBUG），打包后输出文件（WARN）
 - 日志已脱敏：`stoken` / `ltoken` / `mid` / 各类 token / 手机号 / 邮箱统一打码，`uid` / `ticket` 保留便于排查
+- 标签分类：`Main` / `GUI` / `Config` / `ConfigEditor` / `CookieRefresh` / `PlatformAccount` / `BiliBili` / `DouyinLive` / `Geetest` 等
 
 ---
 
@@ -293,7 +282,7 @@ pyinstaller --onefile --windowed \
 | pyzbar | 0.1.9 | 二维码解码（主用，OpenCV 兜底） | 需系统 zbar 库 |
 | qrcode | 8.2 | 生成登录二维码 | |
 | cryptography | 49.0.0 | BSGamesdk RSA 签名 | |
-| curl_cffi | 0.16.0 | 模拟真实 TLS 指纹绕过 WAF | **可选**：装了才用，未装自动回退 `requests` |
+| curl_cffi | 0.16.0 | 模拟真实 TLS 指纹绕过 WAF | 已列入 `requirements.txt`；缺失时自动回退 `requests` |
 
 **系统级依赖（非 pip 包）**：
 
@@ -318,8 +307,15 @@ pyinstaller --onefile --windowed \
 - **UI 剥离/回退（保留功能）**：去掉全局 QSS 接入、自绘标题栏/缩放手柄与 `MBox` 样式层，恢复系统原生窗口与 `QMessageBox`；`ui/theme.py` 仅保留字体令牌/图标/圆角头像等基础能力（`build_qss()` 保留未接入）。主窗口回退旧版尺寸/间距/普通按钮/表格样式，账号表头与选中态恢复旧视觉；下拉仍保留头像、三态状态、标题、删除键等信息展示。
 - **直播间交互与详情修复**：`RoomCombo` 文本区点击可展开历史；空历史提示；房间详情保存后立即刷新历史；切平台先递增 `_room_info_token`，避免旧平台在途结果刷错当前界面；删除键直删、右键不误删；下拉删除键按下态对齐修正。
 - **抖音详情解析修复**：`scanner/livestream.py` 的 `fetch_room_detail` 兼容 `data.room` / `data.data[0]` / `data.data` 及 `owner/user` 回退，修复部分抖音房间查不到主播/标题/头像的问题（如 `764834816589` 实测可查）。
+- **抖音扫码登录接口**：参考 douflow 的做法改为浏览器驱动——WebEngine 加载官方 `douyin.com/user/self` 页（桌面 Chrome UA），注入 XHR/fetch 钩子拦截官方 `get_qrcode`/`check_qrconnect` 响应，把二维码显示到原生 QLabel、WebView 退到后台继续驱动轮询；不再自己请求会返回 `error_code 22 非法应用` 的 passport 接口。Cookie 仍从 CookieJar 收割。
 - **状态刷新与性能**：`StatusCheckWorker` 改为 4 线程并行批量刷新，stop 后不 emit（单个在途 HTTP 请求仍无法硬中断）；`round_pixmap` 增加 `(cacheKey,size,radius)` 小缓存，减轻下拉/头像重绘开销。
 - **清理与配置**：删除未使用的 `ui/add_account_dialog.py`，清理 `_pill`、未用导入、隐藏 `room_info_label` 残留更新、`room_avatars/get_room_avatar/update_room_avatar` 死代码路径；`room_history` 上限 5→10（`core/config.py`）；`utils/update.py` 版本号更新为 `2026.12.02`。
+- **本轮 git 工作区改动（未提交）汇总**：
+  - `ui/config_editor.py`：列出 Config 目录下全部 3 个 json，不再过滤掉 `config.json`。
+  - `ui/cookie_refresh_dialog.py`：抖音二维码改由原生 QLabel 显示、WebView 移到离屏独立窗口后台驱动；进度条改 4px 细条；打开窗口/切换平台自动生成二维码；二维码出现或过期后恢复「刷新Cookie」按钮。
+  - `core/user_profile.py`、`ui/profile_dialog.py`（新增），`core/config.py`：设置菜单「我的平台账号」读取并缓存抖音/B站自己的头像、用户ID与编号，支持刷新。
+  - `core/logger.py`：新增 `CookieRefresh` / `PlatformAccount` / `ConfigEditor` / `Geetest` 独立日志 tag，并修复 `geetest_log` 调用不存在方法的 bug。
+  - `ui/main_window.py`：设置菜单入口替换、主播名完整显示（不再截尾字）；扫描按钮去图标，运行时绿底「监视中」、悬停变红底「停止监视」，并去掉焦点虚线框；更新应用内更新日志。
 
 ### 2026-11-29
 

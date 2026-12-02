@@ -40,7 +40,10 @@ from ui import theme
 from api import MhyApi, GameType, ServerType, ScanRet, LoginQRCodeState, PANDA_RETCODE_QR_USED
 from ui.login_window import LoginWindow
 from utils.update import restart_program
-from core.logger import scanner_log, qr_log, main_log, poll_log, bili_log, gui_log, debug, info, warn, error, LogLevel
+from core.logger import (
+    scanner_log, qr_log, main_log, poll_log, bili_log, gui_log,
+    platform_log, debug, info, warn, error, LogLevel,
+)
 from core.logger import Logger
 
 # 参考 ErYouScanner v2.0.3 的 account_precheck=disabled：官服扫码不预校验
@@ -203,6 +206,45 @@ class GameComboDelegate(QStyledItemDelegate):
         editor.setGeometry(option.rect)
 
 
+class MonitorButton(QPushButton):
+    """监视按钮：空闲普通样式；运行中绿底「监视中」，悬停变红「停止监视」。"""
+
+    def __init__(self, idle_text: str, running_text: str, parent=None):
+        super().__init__(idle_text, parent)
+        self._idle_text = idle_text
+        self._running_text = running_text
+        self._active = False
+        self._hovered = False
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 去掉点击后的黑色虚线框
+
+    def set_active(self, active: bool):
+        self._active = active
+        self._apply()
+
+    def enterEvent(self, event):
+        self._hovered = True
+        self._apply()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hovered = False
+        self._apply()
+        super().leaveEvent(event)
+
+    def _apply(self):
+        if not self._active:
+            self.setText(self._idle_text)
+            self.setStyleSheet("")
+            return
+        # 悬停时用红色把「停止」这个破坏性动作凸显出来
+        stop = self._hovered
+        self.setText("停止监视" if stop else self._running_text)
+        color = theme.DANGER if stop else theme.SUCCESS
+        self.setStyleSheet(
+            f"QPushButton {{ background: {color}; color: #ffffff; font-weight: bold; }}"
+        )
+
+
 class MainWindow(QMainWindow):
     """主窗口"""
     
@@ -228,6 +270,16 @@ class MainWindow(QMainWindow):
     )
 
     CHANGELOG_HTML = f"""
+            <h3>2026-12-02</h3>
+            <ul>
+                <li>配置编辑器：列出 Config 目录下全部 json（config / cookie / userinfo），不再漏掉 config.json</li>
+                <li>抖音扫码登录：二维码改为原生标签显示，WebView 移到离屏独立窗口后台驱动，页面文字与阴影不再透到二维码上</li>
+                <li>刷新 Cookie 进度条改为 4px 细条；打开刷新窗口或切换平台即自动生成二维码，无需再点「刷新Cookie」</li>
+                <li>设置菜单「打开项目主页」改为「我的平台账号」：查看抖音 / B站自己的头像、用户ID与编号，支持刷新并缓存</li>
+                <li>「监视屏幕」「监视直播间」按钮去掉图标：监视中绿底显示「监视中」，鼠标悬停变红底「停止监视」</li>
+                <li>补齐上述功能的运行日志（配置加载、二维码刷新、账号信息获取与缓存）</li>
+            </ul>
+            <hr>
             <h3>2026-12-01</h3>
             <ul>
                 <li>界面改版：统一配色/字体/圆角与间距，直播间信息收进圆角卡片，头像从 50px 放大到 72px</li>
@@ -421,6 +473,11 @@ class MainWindow(QMainWindow):
         self.streamer_name_label.setObjectName("streamerName")
         self.streamer_name_label.setFont(theme.app_font(theme.FS_DISPLAY + 2, bold=True))
         self.streamer_name_label.setStyleSheet(f"color: {theme.TEXT};")
+        # 主播名优先完整显示：不许被标题挤到比自身内容还窄
+        self.streamer_name_label.setSizePolicy(
+            QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Preferred
+        )
+        self.streamer_name_label.setWordWrap(False)
         self.streamer_title_label = QLabel("")
         self.streamer_title_label.setObjectName("streamerTitle")
         self.streamer_title_label.setFont(theme.app_font(theme.FS_BODY))
@@ -468,6 +525,7 @@ class MainWindow(QMainWindow):
             self.platform_combo.setItemData(i, Qt.AlignmentFlag.AlignCenter, Qt.ItemDataRole.TextAlignmentRole)
         self.platform_combo.setCurrentIndex(self.config.config.last_platform)
         self.platform_combo.setFixedWidth(78)
+        self.platform_combo.setFixedHeight(30)  # 与房间输入框等高，避免一高一矮
         self.platform_combo.setStyleSheet(
             "#platformCombo { text-align: center; padding-left: 0px; padding-right: 14px; }"
             "#platformCombo::item { text-align: center; }"
@@ -589,11 +647,11 @@ class MainWindow(QMainWindow):
         # 控制按钮区域
         button_layout = QHBoxLayout()
 
-        self.btn_screen_scan = QPushButton("监视屏幕")
+        self.btn_screen_scan = MonitorButton("监视屏幕", "屏幕监视中", self)
         self.btn_screen_scan.clicked.connect(self.toggle_screen_scan)
         button_layout.addWidget(self.btn_screen_scan)
 
-        self.btn_stream_scan = QPushButton("监视直播间")
+        self.btn_stream_scan = MonitorButton("监视直播间", "直播监视中", self)
         self.btn_stream_scan.clicked.connect(self.toggle_stream_scan)
         button_layout.addWidget(self.btn_stream_scan)
 
@@ -724,9 +782,9 @@ class MainWindow(QMainWindow):
         refresh_cookie_action.triggered.connect(self.show_cookie_refresh_dialog)
         settings_menu.addAction(refresh_cookie_action)
         
-        open_project_action = QAction("打开项目主页", self)
-        open_project_action.triggered.connect(self.open_project_page)
-        settings_menu.addAction(open_project_action)
+        platform_account_action = QAction("我的平台账号", self)
+        platform_account_action.triggered.connect(self.show_platform_accounts)
+        settings_menu.addAction(platform_account_action)
         
         # 帮助菜单
         help_menu = menubar.addMenu("帮助")
@@ -981,6 +1039,8 @@ class MainWindow(QMainWindow):
         detail = self.config.get_room_detail(platform, room_id) if room_id else {}
         if not room_id or not detail:
             self.streamer_name_label.setText("未选择直播间")
+            self.streamer_name_label.setToolTip("")
+            self.streamer_name_label.setMinimumWidth(0)
             self.streamer_title_label.setText("")
             self._room_info_text = ""
             self._set_live_chip(None)
@@ -997,6 +1057,12 @@ class MainWindow(QMainWindow):
             state = "offline"
         title = detail.get("title") or ""
         self.streamer_name_label.setText(uname)
+        self.streamer_name_label.setToolTip(uname)
+        # 首次布局时 QLabel 还没拿到最终宽度会裁掉尾字；按文字实测宽度兜底，
+        # 刷新后重新计算也不会出现「刷新前后不一样」
+        self.streamer_name_label.setMinimumWidth(
+            self.streamer_name_label.fontMetrics().horizontalAdvance(uname) + 2
+        )
         self._room_info_text = title
         self._set_label_text(self.streamer_title_label, title)
         self._set_live_chip(state)
@@ -1058,13 +1124,9 @@ class MainWindow(QMainWindow):
         self._set_hint("")
 
     @staticmethod
-    def _set_scan_button_state(btn: QPushButton, active: bool, idle_text: str, idle_icon: str):
-        """扫描按钮：运行中换成红色「停止监视」+ 方块图标"""
-        btn.setText("停止监视" if active else idle_text)
-        btn.setIcon(theme.glyph("stop" if active else idle_icon, "#ffffff"))
-        btn.setProperty("state", "active" if active else "")
-        btn.style().unpolish(btn)
-        btn.style().polish(btn)
+    def _set_scan_button_state(btn: MonitorButton, active: bool):
+        """扫描按钮状态：绿底「监视中」，悬停时红底「停止监视」。"""
+        btn.set_active(active)
 
     def _flash_status(self, text: str):
         """非扫描状态下短暂显示提示"""
@@ -1956,7 +2018,7 @@ class MainWindow(QMainWindow):
         self.screen_scanner.start()
         self.is_screen_scanning = True
 
-        self._set_scan_button_state(self.btn_screen_scan, True, "监视屏幕", "screen")
+        self._set_scan_button_state(self.btn_screen_scan, True)
         self._set_hint("正在监视屏幕...")
     
     def stop_screen_scan(self):
@@ -1972,7 +2034,7 @@ class MainWindow(QMainWindow):
             self.screen_scanner = None
 
         self.is_screen_scanning = False
-        self._set_scan_button_state(self.btn_screen_scan, False, "监视屏幕", "screen")
+        self._set_scan_button_state(self.btn_screen_scan, False)
         self._set_hint("屏幕监视已停止")
         QTimer.singleShot(1000, self._set_hint_empty)
         main_log("屏幕扫描已停止")
@@ -2065,7 +2127,7 @@ class MainWindow(QMainWindow):
         self.stream_scanner.start()
         self.is_stream_scanning = True
         
-        self._set_scan_button_state(self.btn_stream_scan, True, "监视直播间", "play")
+        self._set_scan_button_state(self.btn_stream_scan, True)
 
         # 若勾选了「启动时自动监视屏幕」，在监视直播间的同时联动启动屏幕监视
         if self.action_auto_start.isChecked() and not self.is_screen_scanning:
@@ -2093,7 +2155,7 @@ class MainWindow(QMainWindow):
             self.stream_scanner = None
 
         self.is_stream_scanning = False
-        self._set_scan_button_state(self.btn_stream_scan, False, "监视直播间", "play")
+        self._set_scan_button_state(self.btn_stream_scan, False)
         self._set_hint("直播监视已停止")
         QTimer.singleShot(1000, self._set_hint_empty)
         main_log("直播扫描已停止")
@@ -2266,13 +2328,11 @@ class MainWindow(QMainWindow):
         dialog = CookieRefreshDialog(self)
         dialog.exec()
 
-    def open_project_page(self):
-        """打开项目主页（不做自动更新，不下载安装包）"""
-        import webbrowser
-        app = QApplication.instance()
-        ver = app.applicationVersion() if app else ""
-        webbrowser.open(self.GITHUB_URL)
-        gui_log(f"已打开项目主页 {self.GITHUB_URL}（当前版本 {ver}）")
+    def show_platform_accounts(self):
+        """查看抖音/B站自己的头像、用户ID与编号"""
+        platform_log("打开「我的平台账号」，开始获取抖音/B站账号信息")
+        from ui.profile_dialog import ProfileDialog
+        ProfileDialog(self).exec()
 
     def _show_info_dialog(self, title: str, body: QWidget, width: int = 520, height: int = 380):
         """统一风格的信息弹窗：自绘标题栏，不用 Windows 系统画的标题条"""

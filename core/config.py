@@ -135,6 +135,7 @@ class AppConfig:
     room_details: dict = field(default_factory=dict)  # key="bili:123"/"douyin:xxx" → {is_live,title,uname,avatar}
     douyin_cookie: str = ""         # 抖音直播 Cookie 字符串（空=使用内置默认/自动刷新；扫码登录后含sessionid等）
     bilibili_cookie: str = ""      # B站直播 Cookie 字符串（空=使用自动刷新；扫码登录后含SESSDATA等登录态）
+    platform_profiles: dict = field(default_factory=dict)  # 自己的平台账号信息：douyin/bilibili → {name,id,number,avatar}
     default_account_uid: str = ""
     default_account_server_type: int = 1
     log_output_mode: str = "console" if not getattr(sys, 'frozen', False) else "file"  # "console" / "file"
@@ -218,6 +219,7 @@ class AppConfig:
                            or data.get("douyin_user_cookie", "")),  # 兼容旧版 douyin_user_cookie
             bilibili_cookie=(data.get("bilibili_cookie", "")
                              or data.get("bilibili_user_cookie", "")),  # 兼容旧版 bilibili_user_cookie
+            platform_profiles=dict(data.get("platform_profiles", {})),
             default_account_uid=default_uid,
             default_account_server_type=default_server,
             log_output_mode=data.get("log_output_mode", "console" if not getattr(sys, 'frozen', False) else "file"),
@@ -264,6 +266,7 @@ class AppConfig:
             "room_history_douyin": self.room_history_douyin[:ROOM_HISTORY_LIMIT],
             "room_history_bilibili": self.room_history_bilibili[:ROOM_HISTORY_LIMIT],
             "room_details": self.room_details,
+            "platform_profiles": self.platform_profiles,
             "log_output_mode": self.log_output_mode,
             "log_level": self.log_level,
             "editor_font": self.editor_font,
@@ -487,6 +490,20 @@ class ConfigManager:
     def update_bilibili_cookie(self, value: str):
         self._config.bilibili_cookie = value
         self._save_cookie()
+
+    @staticmethod
+    def _profile_key(platform: int) -> str:
+        return "douyin" if platform == 0 else "bilibili"
+
+    def get_platform_profile(self, platform: int) -> dict:
+        return self._config.platform_profiles.get(self._profile_key(platform), {})
+
+    def update_platform_profile(self, platform: int, profile: dict):
+        key = self._profile_key(platform)
+        existing = self._config.platform_profiles.get(key, {})
+        existing.update(profile)
+        self._config.platform_profiles[key] = existing
+        self.save_settings()
 
     def update_auto_exit(self, value: bool):
         self._config.auto_exit = value

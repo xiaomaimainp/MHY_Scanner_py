@@ -16,7 +16,7 @@ from PyQt6.QtGui import QPixmap, QImage
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings, QWebEnginePage
 
-from core.logger import qr_log, bili_log, douyin_log, LogLevel
+from core.logger import qr_log, bili_log, douyin_log, cookie_log, LogLevel
 from ui import theme
 
 
@@ -182,9 +182,12 @@ class CookieRefreshDialog(QDialog):
         # === 抖音 WebEngine 登录相关 ===
         self._web_view: QWebEngineView | None = None
         self._douyin_login_timer: QTimer | None = None
+        self._douyin_qr_timer: QTimer | None = None
         self._douyin_cookies: dict[str, str] = {}  # 收集的抖音 cookie
         self._douyin_login_done = False
         self._douyin_login_started = 0.0  # 开始时间戳，用于超时检测
+        self._douyin_qr_seen = False       # 是否已从官方页面截获二维码
+        self._douyin_qr_state = "wait"     # wait / scanned / success / expired
 
         self._qr_generation = 0  # 每次刷新递增，丢弃上一次刷新迟到的信号
         self._init_ui()
@@ -227,11 +230,16 @@ class CookieRefreshDialog(QDialog):
         qr_page_layout.addWidget(self.qr_label, alignment=Qt.AlignmentFlag.AlignCenter)
         self._qr_stack.addWidget(qr_page)
 
-        # 第1页：抖音 QWebEngineView（延迟创建）
-        self._web_page_widget = QWidget()
+        # 抖音 WebEngine 只作后台驱动：放进独立的离屏顶层窗口（Qt.Tool 不进任务栏）。
+        # QWebEngineView 是独立渲染层，留在对话框内会把网页文字透到二维码上；
+        # 放到屏幕外既能完整渲染/跑 JS，又不会出现在界面上，用户只看得到原生二维码标签
+        self._web_page_widget = QWidget(
+            None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+        )
         self._web_page_layout = QVBoxLayout(self._web_page_widget)
         self._web_page_layout.setContentsMargins(0, 0, 0, 0)
-        self._qr_stack.addWidget(self._web_page_widget)
+        self._web_page_widget.setGeometry(-10000, -10000, 400, 500)
+        self._web_page_widget.show()
 
         self._qr_stack.setCurrentIndex(0)
         qr_layout.addWidget(self._qr_stack)
@@ -269,9 +277,16 @@ class CookieRefreshDialog(QDialog):
         self.manual_group.setLayout(manual_layout)
         layout.addWidget(self.manual_group)
 
-        # ---- 进度条 ----
+        # ---- 进度条：细条，避免默认大绿块挤占布局 ----
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 0)  # 不确定进度
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(4)
+        self.progress_bar.setStyleSheet(
+            f"QProgressBar {{ border: none; background: {theme.SURFACE_SUBTLE}; "
+            "border-radius: 2px; }"
+            f"QProgressBar::chunk {{ background: {theme.SUCCESS}; border-radius: 2px; }}"
+        )
         self.progress_bar.hide()
         layout.addWidget(self.progress_bar)
 
@@ -308,14 +323,11 @@ class CookieRefreshDialog(QDialog):
         self._stop_douyin_web_login()
         self.refresh_btn.setEnabled(True)
         self.progress_bar.hide()
-        # 切换显示：B站用 QLabel，抖音用 QWebEngineView
-        if idx == 0:
-            self._qr_stack.setCurrentIndex(1)
-            self._web_page_widget.show()
-        else:
-            self._qr_stack.setCurrentIndex(0)
-            self.qr_label.clear()
-            self.qr_label.setText("点击下方「刷新 Cookie」获取二维码，\n扫码后自动检测登录状态")
+        # 两个平台都只显示原生二维码标签；抖音 WebView 永远在后台驱动
+        self._qr_stack.setCurrentIndex(0)
+        self.qr_label.clear()
+        self.qr_label.setText("点击下方「刷新 Cookie」获取二维码，\n扫码后自动检测登录状态")
+        self.qr_label.setPixmap(QPixmap())
         self.status_label.setText("")
         self.status_label.setStyleSheet(f"color: {theme.TEXT_MUTED};")
         # 手动导入提示跟随平台
@@ -328,13 +340,18 @@ class CookieRefreshDialog(QDialog):
             self.cookie_text.setPlaceholderText(
                 "sessionid=...; ..." if idx == 0 else "SESSDATA=...; bili_jct=...; DedeUserID=..."
             )
+        # 打开窗口 / 切换平台即自动生成二维码，不用再点「刷新Cookie」
+        cookie_log(
+            f"打开/切换平台，自动生成{'抖音' if idx == 0 else 'B站'}二维码",
+            LogLevel.INFO,
+        )
+        QTimer.singleShot(0, self._on_refresh)
 
     def _on_refresh(self):
+        if not self.isVisible():
+            return
         self._current_platform = self.platform_combo.currentIndex()
-        if self._current_platform == 0:
-            douyin_log("开始刷新抖音 Cookie")
-        else:
-            bili_log("开始刷新B站 Cookie")
+        cookie_log(f"开始刷新{'抖音' if self._current_platform == 0 else 'B站'} Cookie（自动生成二维码）")
         if self._current_platform == 0:
             self._do_douyin_refresh()
         else:
@@ -345,7 +362,7 @@ class CookieRefreshDialog(QDialog):
         self.refresh_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.progress_bar.show()
-        self.status_label.setText("正在打开抖音登录页面...")
+        self.status_label.setText("正在获取抖音二维码...")
         self.status_label.setStyleSheet(f"color: {theme.INFO};")
         self._douyin_login_done = False
         self._douyin_cookies.clear()
@@ -355,10 +372,20 @@ class CookieRefreshDialog(QDialog):
         # 初始化 WebEngine（如果尚未初始化）
         self._setup_douyin_web_view()
 
-        # 加载抖音登录页面（真浏览器，无需担心 anti-bot）
-        self._web_view.load(QUrl("https://www.douyin.com/passport/login/"))
+        # 加载抖音「我的」页面：官方前端自己会渲染登录弹窗并调用 get_qrcode / check_qrconnect，
+        # 我们只拦截响应拿二维码，不自己构造 passport 请求（避免 error_code 22 非法应用）
+        self._douyin_qr_seen = False
+        self._douyin_qr_state = "wait"
+        self.qr_label.clear()
+        self.qr_label.setText("正在获取抖音二维码...")
+        self.qr_label.setPixmap(QPixmap())
+        self._web_view.load(QUrl("https://www.douyin.com/user/self"))
 
-        # 启动定时器检测登录成功（每 1.5 秒检查 cookie）
+        # 定时读取官方二维码（1.1 秒）+ 检测登录成功（1.5 秒检查 cookie）
+        if self._douyin_qr_timer is None:
+            self._douyin_qr_timer = QTimer(self)
+            self._douyin_qr_timer.timeout.connect(self._poll_douyin_qr)
+        self._douyin_qr_timer.start(1100)
         if self._douyin_login_timer is None:
             self._douyin_login_timer = QTimer(self)
             self._douyin_login_timer.timeout.connect(self._check_douyin_web_login)
@@ -371,11 +398,11 @@ class CookieRefreshDialog(QDialog):
         # --- 伪装成正常 Chrome 浏览器，避免被抖音识别为非法应用 ---
         # 使用独立 profile，避免污染默认 profile 的 cookie / 设置
         profile = QWebEngineProfile("douyin_login", self)
-        # 关键：User-Agent 去掉 QtWebEngine 标识，用标准 Chrome UA
+        # 关键：用真实桌面 Chrome UA（去掉 QtWebEngine 标识），降低被判「非法应用」的概率
         profile.setHttpUserAgent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/131.0.0.0 Safari/537.36"
+            "Chrome/146.0.0.0 Safari/537.36"
         )
         profile.setHttpAcceptLanguage("zh-CN,zh;q=0.9,en;q=0.8")
         # 关闭可能暴露自动化特征的设置
@@ -401,6 +428,144 @@ class CookieRefreshDialog(QDialog):
         # 监控页面加载
         self._web_view.loadFinished.connect(self._on_douyin_web_load_finished)
 
+    def _inject_douyin_qr_interceptor(self):
+        """注入 XHR/fetch 钩子，拦截官方 get_qrcode / check_qrconnect 的响应。
+
+        参考 douflow 的做法：让抖音自己的前端发请求（带正确的 aid/bdms 签名），
+        我们只读响应里的 Base64 二维码和扫码状态，不自己构造 passport 请求。
+        """
+        hook_js = (
+            "(function(){"
+            "if (window.__dfQrHooked) return '1';"
+            "window.__dfQrHooked = true;"
+            "window.__dfCapturedQr = '';"
+            "window.__dfCapturedSt = 'wait';"
+            "var inspect = function(url, text){"
+            "  if (!url || !text || text.charAt(0) !== '{') return;"
+            "  if (url.indexOf('get_qrcode') >= 0) {"
+            "    try {"
+            "      var j = JSON.parse(text);"
+            "      var d = j && j.data ? j.data : j;"
+            "      if (d && typeof d.qrcode === 'string' && d.qrcode.length > 500) {"
+            "        window.__dfCapturedQr = d.qrcode.indexOf('data:image/') === 0"
+            "          ? d.qrcode : ('data:image/png;base64,' + d.qrcode);"
+            "        window.__dfCapturedSt = 'wait';"
+            "      }"
+            "    } catch(e) {}"
+            "  } else if (url.indexOf('check_qrconnect') >= 0) {"
+            "    try {"
+            "      var j2 = JSON.parse(text);"
+            "      var d2 = j2 && j2.data ? j2.data : j2;"
+            "      if (d2 && d2.status !== undefined) {"
+            "        var s = String(d2.status).toLowerCase();"
+            "        if (s === '2' || s === 'scanned') window.__dfCapturedSt = 'scanned';"
+            "        else if (s === '3' || s === 'confirmed') window.__dfCapturedSt = 'success';"
+            "        else if (s === '4' || s === '5' || s === 'expired') window.__dfCapturedSt = 'expired';"
+            "      }"
+            "    } catch(e) {}"
+            "  }"
+            "};"
+            "var origOpen = XMLHttpRequest.prototype.open;"
+            "XMLHttpRequest.prototype.open = function(m,u){ this.__dfUrl = String(u||''); return origOpen.apply(this, arguments); };"
+            "var origSend = XMLHttpRequest.prototype.send;"
+            "XMLHttpRequest.prototype.send = function(){"
+            "  this.addEventListener('load', function(){ try { inspect(this.__dfUrl, this.responseText); } catch(e){} });"
+            "  return origSend.apply(this, arguments);"
+            "};"
+            "if (window.fetch) {"
+            "  var origFetch = window.fetch;"
+            "  window.fetch = function(input, init){"
+            "    var u = typeof input === 'string' ? input : (input && input.url ? input.url : '');"
+            "    return origFetch.apply(this, arguments).then(function(resp){"
+            "      if (u.indexOf('get_qrcode') >= 0 || u.indexOf('check_qrconnect') >= 0) {"
+            "        try { resp.clone().text().then(function(t){ inspect(u, t); }); } catch(e){}"
+            "      }"
+            "      return resp;"
+            "    });"
+            "  };"
+            "}"
+            "return 'ok';"
+            "})()"
+        )
+        try:
+            self._web_view.page().runJavaScript(hook_js)
+        except Exception:
+            pass
+
+    def _poll_douyin_qr(self):
+        """读取拦截到的官方二维码/状态，显示到原生 QLabel（WebView 仍在后台驱动登录）。"""
+        if self._douyin_login_done or self._web_view is None:
+            return
+        script = (
+            "(function(){"
+            "try {"
+            "  var bodyText = document.body ? (document.body.innerText || '') : '';"
+            "  var st = window.__dfCapturedSt || 'wait';"
+            "  if (bodyText.indexOf('已扫码') >= 0 || bodyText.indexOf('请在手机上确认') >= 0) st = 'scanned';"
+            "  else if (bodyText.indexOf('二维码已失效') >= 0 || bodyText.indexOf('已过期') >= 0) st = 'expired';"
+            "  return JSON.stringify({ st: st, src: window.__dfCapturedQr || '' });"
+            "} catch(e) { return ''; }"
+            "})()"
+        )
+        try:
+            self._web_view.page().runJavaScript(script, self._on_douyin_qr_captured)
+        except Exception:
+            pass
+
+    def _on_douyin_qr_captured(self, raw):
+        """处理拦截结果：显示二维码 / 更新扫码提示 / 成功时收割 Cookie。"""
+        try:
+            text = raw.strip() if isinstance(raw, str) else ""
+            if text.startswith('"') and text.endswith('"'):
+                text = text[1:-1].replace('\\"', '"')
+            if not text.startswith("{"):
+                return
+            import json as _json
+            parsed = _json.loads(text)
+        except Exception:
+            return
+        src = parsed.get("src", "") or ""
+        st = parsed.get("st", "wait") or "wait"
+
+        # 二维码：Base64 PNG 直接显示到原生 QLabel，WebView 切到后台继续驱动官方轮询
+        if src.startswith("data:image/") and len(src) > 1000 and not self._douyin_qr_seen:
+            try:
+                import base64 as _b64
+                from PyQt6.QtCore import QByteArray
+                b64 = src.split(",", 1)[1] if "," in src else src
+                pix = QPixmap()
+                pix.loadFromData(QByteArray.fromBase64(b64.encode("ascii")))
+                if not pix.isNull():
+                    pix = pix.scaled(
+                        220, 220, Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self.qr_label.setPixmap(pix)
+                    self._qr_stack.setCurrentIndex(0)
+                    self._douyin_qr_seen = True
+                    self.progress_bar.hide()
+                    # 二维码已出，恢复「刷新Cookie」：过期后可点它重新获取
+                    self.refresh_btn.setEnabled(True)
+            except Exception:
+                pass
+
+        if st == "scanned" and self._douyin_qr_state != "scanned":
+            self._douyin_qr_state = "scanned"
+            self.status_label.setText("已扫码！请在抖音 App 中点击「确认登录」")
+            self.status_label.setStyleSheet(f"color: {theme.ACCENT}; font-weight: bold;")
+        elif st == "success":
+            self.status_label.setText("已确认授权，正在同步登录态...")
+            self.status_label.setStyleSheet(f"color: {theme.SUCCESS}; font-weight: bold;")
+            self._check_douyin_web_login()
+        elif st == "expired" and self._douyin_qr_state != "expired":
+            self._douyin_qr_state = "expired"
+            self.status_label.setText("二维码已过期，点击「刷新Cookie」重新获取")
+            self.status_label.setStyleSheet(f"color: {theme.WARNING};")
+            self.refresh_btn.setEnabled(True)
+        elif st == "wait" and self._douyin_qr_state == "wait" and self._douyin_qr_seen:
+            self.status_label.setText("请使用抖音 App 扫一扫，或保存二维码后从相册识别")
+            self.status_label.setStyleSheet(f"color: {theme.INFO};")
+
     def _on_douyin_web_cookie_added(self, cookie):
         """收集 WebEngine 浏览器中设置的所有 cookie"""
         try:
@@ -418,6 +583,8 @@ class CookieRefreshDialog(QDialog):
             self._stop_douyin_web_login()
             self._do_tourist_fallback()
             return
+        # 每次页面加载完成都重新注入钩子（页面导航会清空 window 上的注入）
+        self._inject_douyin_qr_interceptor()
         # 检查页面内容是否返回了反爬错误 JSON
         try:
             self._web_view.page().runJavaScript(
@@ -463,17 +630,7 @@ class CookieRefreshDialog(QDialog):
 
         if has_session:
             self._on_douyin_web_login_success()
-        else:
-            # 还没登录，更新状态提示
-            current_url = self._web_view.url().toString() if self._web_view else ""
-            if "passport/login" in current_url:
-                self.status_label.setText("请使用 抖音APP 扫描页面中的二维码")
-                self.status_label.setStyleSheet(f"color: {theme.INFO};")
-                self.progress_bar.hide()
-            elif self.status_label.text() == "正在打开抖音登录页面...":
-                self.status_label.setText("请使用 抖音APP 扫描页面中的二维码")
-                self.status_label.setStyleSheet(f"color: {theme.INFO};")
-                self.progress_bar.hide()
+        # 未登录时的提示统一由 _on_douyin_qr_captured 管理，避免两处抢着写同一标签造成文字重合
 
     def _on_douyin_web_login_success(self):
         """抖音 WebEngine 登录成功，提取并保存 Cookie"""
@@ -522,6 +679,8 @@ class CookieRefreshDialog(QDialog):
         """停止 WebEngine 登录检测"""
         if self._douyin_login_timer:
             self._douyin_login_timer.stop()
+        if self._douyin_qr_timer:
+            self._douyin_qr_timer.stop()
         self._douyin_login_done = False
         self._douyin_cookies.clear()
         if self._web_view:
@@ -843,4 +1002,9 @@ class CookieRefreshDialog(QDialog):
     def closeEvent(self, event):
         self._stop_polling()
         self._stop_douyin_web_login()
+        if self._web_page_widget is not None:
+            self._web_page_widget.close()
+            self._web_page_widget.deleteLater()
+            self._web_page_widget = None
+            self._web_view = None
         super().closeEvent(event)

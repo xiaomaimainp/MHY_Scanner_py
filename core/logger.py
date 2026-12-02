@@ -311,6 +311,25 @@ class Logger:
     def bili_sdk(cls, msg: str, level: int = LogLevel.INFO):
         cls._log(LogLevel.to_name(level), "BSGameSDK", msg)
 
+    @classmethod
+    def geetest(cls, msg: str, level: int = LogLevel.INFO):
+        cls._log(LogLevel.to_name(level), "Geetest", msg)
+
+    @classmethod
+    def cookie_refresh(cls, msg: str, level: int = LogLevel.INFO):
+        """Cookie 刷新（二维码生成/收割、平台切换）"""
+        cls._log(LogLevel.to_name(level), "CookieRefresh", msg)
+
+    @classmethod
+    def platform_account(cls, msg: str, level: int = LogLevel.INFO):
+        """我的平台账号（头像/ID/编号获取与缓存）"""
+        cls._log(LogLevel.to_name(level), "PlatformAccount", msg)
+
+    @classmethod
+    def config_editor(cls, msg: str, level: int = LogLevel.INFO):
+        """配置编辑器（文件加载/保存）"""
+        cls._log(LogLevel.to_name(level), "ConfigEditor", msg)
+
 
 # ---- 常用快捷函数 ----
 
@@ -349,6 +368,15 @@ def bsgsdk_log(msg: str, level: int = LogLevel.INFO):
 
 def geetest_log(msg: str, level: int = LogLevel.INFO):
     Logger.geetest(msg, level)
+
+def cookie_log(msg: str, level: int = LogLevel.INFO):
+    Logger.cookie_refresh(msg, level)
+
+def platform_log(msg: str, level: int = LogLevel.INFO):
+    Logger.platform_account(msg, level)
+
+def config_editor_log(msg: str, level: int = LogLevel.INFO):
+    Logger.config_editor(msg, level)
 
 def debug(msg: str):
     Logger.debug("DEBUG", msg)
