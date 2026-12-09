@@ -60,6 +60,7 @@ class GameType(IntEnum):
     │ 云游戏         │ 9    │ (未实现)                                          │
     │ 星穹铁道(备)   │ 11   │ (同 ID=8)                                         │
     │ 绝区零         │ 12   │ https://api-sdk.mihoyo.com/nap_cn/combo/panda/... │
+    │ 星布谷地       │ 13   │ https://api-sdk.mihoyo.com/hyg_cn/combo/panda/... │
     │ 崩坏3(B服)     │ 10000│ https://api-sdk.mihoyo.com/bh3_cn/combo/panda/... │
     └───────────────┴──────┴──────────────────────────────────────────────────┘
 
@@ -79,6 +80,7 @@ class GameType(IntEnum):
     CloudGame = 9      # 云游戏 (未实现端点)
     PJSH = 11          # 崩坏：星穹铁道 (备选ID)
     ZenlessZoneZero = 12  # 绝区零 → api-sdk/nap_cn
+    HYG = 13              # 星布谷地 → api-sdk/hyg_cn (biz_key=hyg_cn)
     Honkai3_BiliBili = 10000  # 崩坏3 BiliBili服 → api-sdk/bh3_cn (带 B站签名)
 
 
@@ -154,6 +156,14 @@ NAP_QRCODE_QUERY = f"{NAP_SDK_BASE}/combo/panda/qrcode/query"
 NAP_QRCODE_SCAN = f"{NAP_SDK_BASE}/combo/panda/qrcode/scan"
 NAP_QRCODE_CONFIRM = f"{NAP_SDK_BASE}/combo/panda/qrcode/confirm"
 
+# ── 星布谷地 (app_id=13, biz_key=hyg_cn) ───────────────────────────
+# 对齐 Rust api.rs HYG_QRCODE_SCAN/CONFIRM。新游戏用 biz_key 区分端点，
+# 不能只靠 app_id 猜关键词。
+HYG_SDK_BASE = f"{API_SDK}/hyg_cn"
+HYG_QRCODE_QUERY = f"{HYG_SDK_BASE}/combo/panda/qrcode/query"
+HYG_QRCODE_SCAN = f"{HYG_SDK_BASE}/combo/panda/qrcode/scan"
+HYG_QRCODE_CONFIRM = f"{HYG_SDK_BASE}/combo/panda/qrcode/confirm"
+
 # ── 通行证 / 账户 API ──────────────────────────────────────────
 # 端点: api-takumi.mihoyo.com (token 交换, 与游戏无关)
 TAKUMI_BASE = "https://api-takumi.mihoyo.com"
@@ -180,9 +190,19 @@ PASSPORT_PANDA_APP_ID = "bll8iq97cem8"
 PASSPORT_SCAN_QR = f"{PASSPORT_BASE}/account/ma-cn-passport/app/scanQRLogin"
 PASSPORT_CONFIRM_QR = f"{PASSPORT_BASE}/account/ma-cn-passport/app/confirmQRLogin"
 
-# PandaScanQRCode 服务端返回码：-107 表示二维码已被使用/过期（常见于直播流延迟，
-# 二维码已被其他账号扫过）。此类失败应继续等待下一张二维码，而非中止扫描。
+# PandaScanQRCode 服务端返回码（对齐 Rust commands.rs 按 retcode 分级）：
+#   -107 二维码已被使用/过期（直播流延迟，常被其他账号扫过）→ 等下一张，不弹错
+#   -106 二维码已过期                                        → 提示重新获取
+#   -104 不是游戏登录码（活动码/参数错配，如 app_id 与端点不一致）→ 提示并停后续流程
+# 三类都属"非程序错误"，用 WARN 级记录，避免被误报为崩溃。
 PANDA_RETCODE_QR_USED = -107
+PANDA_RETCODE_QR_EXPIRED = -106
+PANDA_RETCODE_NOT_LOGIN_QR = -104
+PANDA_BENIGN_RETCODES = (
+    PANDA_RETCODE_QR_USED,
+    PANDA_RETCODE_QR_EXPIRED,
+    PANDA_RETCODE_NOT_LOGIN_QR,
+)
 
 # ── 米游社扫码登录（对齐 C++ MhyApi.hpp GetLoginQrcodeUrl / GetQRCodeState） ──
 # 对齐 C++ 使用 passport-api.mihoyo.com 的 app 版端点（非 miyoushe 的 web 版），
@@ -471,6 +491,8 @@ class MhyApi:
             api_url = HKRPG_QRCODE_QUERY
         elif app_id == 12:  # 绝区零
             api_url = NAP_QRCODE_QUERY
+        elif app_id == 13:  # 星布谷地
+            api_url = HYG_QRCODE_QUERY
         else:
             api_url = QRCODE_QUERY
 
@@ -617,17 +639,8 @@ class MhyApi:
         if url:
             return self._confirm_qrcode_by_url(url, ticket, uid, token, game_type)
 
-        # ── 自动选择 API 端点 ──
-        if app_id == 1:  # 崩坏3
-            api_url = BH3_QRCODE_CONFIRM
-        elif app_id == 4:  # 原神 - 游戏内二维码使用 api-sdk 域名
-            api_url = HK4E_QRCODE_CONFIRM
-        elif app_id == 8:  # 星铁
-            api_url = HKRPG_QRCODE_CONFIRM
-        elif app_id == 12:  # 绝区零
-            api_url = NAP_QRCODE_CONFIRM
-        else:
-            api_url = QRCODE_CONFIRM
+        # ── 自动选择 API 端点（biz_key 优先，对齐 Rust confirm_url_for） ──
+        api_url = MhyApi.get_qrcode_confirm_url(app_id, biz_key)
         
         data = {
             "app_id": app_id,
@@ -854,8 +867,21 @@ class MhyApi:
     # ═══════════════════════════════════════════════════════════════
 
     @staticmethod
-    def get_qrcode_scan_url(app_id: int) -> str:
-        """根据 app_id 返回游戏内二维码 scan 端点（对齐 C++ setGameTypeByBizKey / setGameTypeByAppId）"""
+    def get_qrcode_scan_url(app_id: int, biz_key: str = "") -> str:
+        """根据 app_id 返回游戏内二维码 scan 端点（对齐 C++ setGameTypeByBizKey / setGameTypeByAppId）
+
+        新游戏（如星布谷地 hyg_cn）biz_key 才是端点的可靠依据——对齐 Rust
+        api.rs::scan_url_for_biz：先用 biz_key 覆盖，再回退 app_id 映射。
+        """
+        biz_endpoints = {
+            "hyg_cn": HYG_QRCODE_SCAN,
+            "bh3_cn": BH3_QRCODE_SCAN,
+            "hk4e_cn": HK4E_QRCODE_SCAN,
+            "hkrpg_cn": HKRPG_QRCODE_SCAN,
+            "nap_cn": NAP_QRCODE_SCAN,
+        }
+        if biz_key in biz_endpoints:
+            return biz_endpoints[biz_key]
         if app_id == 1:
             return BH3_QRCODE_SCAN
         elif app_id == 4:
@@ -864,7 +890,49 @@ class MhyApi:
             return HKRPG_QRCODE_SCAN
         elif app_id == 12:
             return NAP_QRCODE_SCAN
+        elif app_id == 13:
+            return HYG_QRCODE_SCAN
         return HK4E_QRCODE_SCAN
+
+    @staticmethod
+    def get_qrcode_confirm_url(app_id: int, biz_key: str = "") -> str:
+        """游戏内二维码 confirm 端点（对齐 Rust api.rs::confirm_url_for）"""
+        biz_confirm = {
+            "hyg_cn": HYG_QRCODE_CONFIRM,
+            "bh3_cn": BH3_QRCODE_CONFIRM,
+            "hk4e_cn": HK4E_QRCODE_CONFIRM,
+            "hkrpg_cn": HKRPG_QRCODE_CONFIRM,
+            "nap_cn": NAP_QRCODE_CONFIRM,
+        }
+        if biz_key in biz_confirm:
+            return biz_confirm[biz_key]
+        return {
+            1: BH3_QRCODE_CONFIRM,
+            4: HK4E_QRCODE_CONFIRM,
+            8: HKRPG_QRCODE_CONFIRM,
+            12: NAP_QRCODE_CONFIRM,
+            13: HYG_QRCODE_CONFIRM,
+        }.get(app_id, QRCODE_CONFIRM)
+
+
+def app_id_for(game_type: GameType) -> int:
+    """game → app_id 映射（对齐 Rust api.rs::app_id_for）。
+
+    旧版在二维码 URL 缺 app_id 时无条件兜底 return 1（崩坏3），
+    导致 game=4 却带 app_id=1 打 hk4e 端点 → 服务端 -104。
+    兜底必须按 game 走，保证端点与 app_id 一致。
+    """
+    mapping = {
+        GameType.Honkai3: 1,
+        GameType.Genshin: 4,
+        GameType.HonkaiStarRail: 8,
+        GameType.PJSH: 8,
+        GameType.ZenlessZoneZero: 12,
+        GameType.HYG: 13,
+        GameType.TearsOfThemis: 2,
+        GameType.Honkai3_BiliBili: 1,
+    }
+    return mapping.get(game_type, 2)
 
     @staticmethod
     def get_passport_qr_param(qr_code: str, key: str, terminators: str = "&") -> str:
@@ -1637,40 +1705,120 @@ class MhyApi:
             return "", ""
 
 
-def get_game_type_from_url(url: str) -> Tuple[GameType, int]:
+def url_param(url: str, key: str) -> str:
+    """从 URL 查询串取参数值（含 # 终止）。对齐 Rust models.rs::url_param。"""
+    needle = key + "="
+    begin = url.find(needle)
+    if begin < 0:
+        return ""
+    value_begin = begin + len(needle)
+    end = len(url)
+    for term in ("&", "#"):
+        idx = url.find(term, value_begin)
+        if idx != -1:
+            end = idx
+            break
+    return url[value_begin:end]
+
+
+def ticket_from_url(url: str) -> str:
+    """ticket = URL ticket 参数（取前 24 字符），否则末尾 24 字符。对齐 Rust ticket_from_url。"""
+    t = url_param(url, "ticket")
+    if t:
+        return t[:24]
+    return url[-24:] if len(url) >= 24 else ""
+
+
+def biz_key_from_url(url: str) -> str:
+    """新游戏（星布谷地 hyg_cn）用 biz_key 区分扫码端点。对齐 Rust biz_key_from_url。"""
+    return url_param(url, "biz_key")
+
+
+def qr_summary(url: str) -> str:
+    """日志脱敏摘要：只打参数名 + ticket 前 8 位，避免整条凭证进日志。对齐 Rust scanner.rs::qr_summary。"""
+    import re as _re
+    params = []
+    # 对齐 Rust：按 ?/&/# 切分后跳过第一段（URL 主体），只留参数名
+    for part in _re.split(r"[?&#]", url)[1:]:
+        if not part:
+            continue
+        key = part.split("=", 1)[0]
+        if key:
+            params.append(key)
+    t = url_param(url, "ticket")
+    hint = t[:8] if t else "无"
+    return f"len={len(url)}, params=[{','.join(params)}], ticket前8位={hint}"
+
+
+def is_game_login_qr(url: str) -> bool:
+    """硬门槛：真正的米哈游游戏登录码必须同时带 app_id 与 ticket 参数。
+
+    活动页/抽奖/关注二维码 URL 里常含 hk4e/genshin 字样，会被关键词兜底
+    误判成原神码——这正是 -104 的根因（app_id 与端点不匹配）。
+    对齐 Rust scanner.rs::process_qr 的硬门槛，必须在派发前挡掉。
     """
-    根据URL offset 79处的3个字符判断游戏类型
-    C++项目逻辑:
-      "8F3" -> 崩坏3   (app_id=1)
-      "9E&" -> 原神     (app_id=4)
-      "8F%" -> 星穹铁道 (app_id=8)
-      "%BA" -> 绝区零   (app_id=12)
+    return bool(url_param(url, "app_id")) and bool(url_param(url, "ticket"))
+
+
+def app_id_from_url(url: str, game: GameType) -> int:
+    """从 URL 精确读取 app_id，兜底用 app_id_for(game)。
+
+    旧版无条件 return 1（崩坏3）导致 game=4(原神) 却带 app_id=1 打 hk4e 端点
+    → 服务端 -104。对齐 Rust scanner.rs::app_id_from_url。
+    """
+    raw = url_param(url, "app_id")
+    if raw.isdigit():
+        app_id = int(raw)
+        if app_id > 0:
+            return app_id
+    return app_id_for(game)
+
+
+def get_game_type_from_url(url: str) -> Tuple[GameType, int]:
+    """根据 URL 判断游戏类型与 app_id（对齐 Rust models.rs::game_from_url）
+
+    优先信任 URL 里明确的 app_id 参数（官服 game id 与 app_id 一致），
+    新游戏上线时无需再猜关键词或固定位置。回退才用 offset 79 / 关键词。
+
     Returns: (GameType, app_id)
     """
-    if len(url) < 82:
+    # 1) 优先读 URL 的 app_id 参数
+    raw_id = url_param(url, "app_id")
+    if raw_id.isdigit():
+        app_id = int(raw_id)
+        if app_id > 0:
+            try:
+                return GameType(app_id), app_id
+            except ValueError:
+                # 未知 app_id（新游戏尚未加入枚举）：交给下面关键词兜底判断 game，
+                # 但 app_id 仍保留 URL 值，确保端点与 app_id 一致。
+                pass
+
+    if len(url) >= 82:
+        offset_79 = url[79:82]
+        game_mappings = {
+            "8F3": GameType.Honkai3,
+            "9E&": GameType.Genshin,
+            "8F%": GameType.HonkaiStarRail,
+            "%BA": GameType.ZenlessZoneZero,
+        }
+        if offset_79 in game_mappings:
+            game = game_mappings[offset_79]
+            return game, app_id_from_url(url, game)
+
+    lower = url.lower()
+    if "hkrpg" in lower or "starrail" in lower or "/sr/" in lower:
+        game = GameType.HonkaiStarRail
+    elif "zzz" in lower or "nap" in lower or "zenless" in lower:
+        game = GameType.ZenlessZoneZero
+    elif "bh3" in lower or "honkai3" in lower:
+        game = GameType.Honkai3
+    elif "genshin" in lower or "hk4e" in lower:
+        game = GameType.Genshin
+    elif "hyg" in lower or "hyg_cn" in lower:
+        game = GameType.HYG
+    else:
         return GameType.UNKNOW, 0
 
-    # URL offset 79 处取 3 个字符
-    offset_79 = url[79:82]
+    return game, app_id_from_url(url, game)
 
-    game_mappings = {
-        "8F3": (GameType.Honkai3, 1),           # 崩坏3
-        "9E&": (GameType.Genshin, 4),           # 原神
-        "8F%": (GameType.HonkaiStarRail, 8),   # 星穹铁道
-        "%BA": (GameType.ZenlessZoneZero, 12), # 绝区零
-    }
-
-    if offset_79 in game_mappings:
-        return game_mappings[offset_79]
-
-    # 回退：根据URL关键词判断
-    if "hkrpg" in url or "SR" in url or "StarRail" in url:
-        return GameType.HonkaiStarRail, 8
-    elif "zzz" in url or "nap" in url.lower() or "Zenless" in url:
-        return GameType.ZenlessZoneZero, 12
-    elif "bh3" in url.lower() or "honkai3" in url.lower():
-        return GameType.Honkai3, 1
-    elif "genshin" in url or "hk4e" in url:
-        return GameType.Genshin, 4
-
-    return GameType.UNKNOW, 0

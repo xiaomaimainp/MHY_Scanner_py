@@ -14,7 +14,10 @@ import numpy as np
 from typing import Optional, Callable, Tuple
 from PyQt6.QtCore import QThread, pyqtSignal
 import mss
-from api import GameType, ServerType, get_game_type_from_url
+from api import (
+    GameType, ServerType, get_game_type_from_url,
+    is_game_login_qr, ticket_from_url, qr_summary, app_id_from_url,
+)
 from core.logger import scanner_log, info, debug, error, LogLevel
 
 # 调试开关：是否保存最新截图
@@ -122,22 +125,34 @@ class ScreenScanner(QThread):
                         scanner_log(f"扫描中... (帧数={frame_count}, 图像={w}x{h}, 二维码={qr_status})", LogLevel.DEBUG)
                         last_debug_print = frame_count
 
-                    # C++ 风格二维码验证：URL长度 >= 85 且 offset 79 匹配已知游戏
+                    # 二维码验证（对齐 Rust scanner.rs::process_qr）：
+                    # 1) 长度 >= 85；2) 硬门槛 app_id + ticket 必须同时存在；
+                    # 3) app_id 用 URL 值，兜底 app_id_for(game)，不再无条件 return 1。
                     if qr_data and len(qr_data) >= 85:
-                        # C++ 风格: URL offset 79 处取 3 字符判断游戏类型
-                        game_type, app_id = get_game_type_from_url(qr_data)
+                        if not is_game_login_qr(qr_data):
+                            scanner_log(
+                                f"忽略非游戏登录码(缺 app_id/ticket): {qr_summary(qr_data)}",
+                                LogLevel.DEBUG,
+                            )
+                            continue
+                        game_type, _ = get_game_type_from_url(qr_data)
                         if game_type == GameType.UNKNOW:
+                            scanner_log(
+                                f"忽略未知游戏二维码: {qr_summary(qr_data)}",
+                                LogLevel.DEBUG,
+                            )
                             continue
 
-                        # C++ 风格: ticket = URL 最后24个字符
-                        ticket = qr_data[-24:]
-
-                        # C++ 风格: 防重复 lastTicket
-                        if ticket and ticket == self._last_ticket:
+                        ticket = ticket_from_url(qr_data)
+                        if not ticket or ticket == self._last_ticket:
                             continue
                         self._last_ticket = ticket
 
-                        scanner_log(f"检测到游戏二维码 (帧数={frame_count}, 类型={game_type.name}, app_id={app_id})")
+                        app_id = app_id_from_url(qr_data, game_type)
+                        scanner_log(
+                            f"检测到游戏二维码 (帧数={frame_count}, 类型={game_type.name}, "
+                            f"app_id={app_id}, {qr_summary(qr_data)})"
+                        )
                         self.qrcode_game_detected.emit(qr_data, int(game_type), app_id)
                         self.qrcode_detected.emit(qr_data)   # 兼容旧信号
 
@@ -362,21 +377,32 @@ class StreamScanner(QThread):
             # 检测并解码二维码（每帧都检测，不再跳帧）
             qr_data = self._detect_qr(frame)
 
-            # C++ 风格二维码验证：URL长度 >= 85 且 offset 79 匹配已知游戏
+            # 二维码验证（对齐 Rust scanner.rs::process_qr，与屏幕扫描同一套硬门槛）
             if qr_data and len(qr_data) >= 85:
-                game_type, app_id = get_game_type_from_url(qr_data)
+                if not is_game_login_qr(qr_data):
+                    scanner_log(
+                        f"直播流忽略非游戏登录码(缺 app_id/ticket): {qr_summary(qr_data)}",
+                        LogLevel.DEBUG,
+                    )
+                    continue
+                game_type, _ = get_game_type_from_url(qr_data)
                 if game_type == GameType.UNKNOW:
+                    scanner_log(
+                        f"直播流忽略未知游戏二维码: {qr_summary(qr_data)}",
+                        LogLevel.DEBUG,
+                    )
                     continue
 
-                # C++ 风格: ticket = URL 最后24个字符
-                ticket = qr_data[-24:]
-
-                # C++ 风格: 防重复 lastTicket
-                if ticket and ticket == self._last_ticket:
+                ticket = ticket_from_url(qr_data)
+                if not ticket or ticket == self._last_ticket:
                     continue
                 self._last_ticket = ticket
 
-                scanner_log(f"直播流检测到游戏二维码 (帧数={self._frame_count}, 类型={game_type.name}, app_id={app_id})")
+                app_id = app_id_from_url(qr_data, game_type)
+                scanner_log(
+                    f"直播流检测到游戏二维码 (帧数={self._frame_count}, 类型={game_type.name}, "
+                    f"app_id={app_id}, {qr_summary(qr_data)})"
+                )
                 self.qrcode_game_detected.emit(qr_data, int(game_type), app_id)
                 self.qrcode_detected.emit(qr_data)
 

@@ -20,6 +20,7 @@ class AccountManager(QObject):
         GameType.Genshin: "原神",
         GameType.HonkaiStarRail: "星穹铁道",
         GameType.ZenlessZoneZero: "绝区零",
+        GameType.HYG: "星布谷地",
     }
     
     # 服务器名称映射

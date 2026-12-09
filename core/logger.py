@@ -1,9 +1,12 @@
 """
 日志模块
 统一管理项目的日志输出，支持控制台 / 文件 / 两者同时输出
-日志文件最大 100KB，超限自动归档（重命名为时间戳.log）
 
-输出模式由 GUI 设置菜单或配置文件控制，logger.py 不再维护默认值。
+日志按启动会话切分：每份 mhy_scanner_<session_id>.log，并用硬链接维护
+固定入口 mhy_scanner.log（对齐 Rust logger.rs）。最多保留最近 10 份会话日志。
+
+关键事件（启动/扫码分支/登录成败/窗口关闭）用 log_always 写入，绕开等级过滤，
+保证"崩溃现象"在日志里可追溯；所有输出在出口统一脱敏。
 """
 import sys
 import os
@@ -13,6 +16,16 @@ from pathlib import Path
 
 # 最大日志文件大小（字节）
 MAX_LOG_SIZE = 100 * 1024  # 100KB
+# 最多保留的按会话日志文件数（对齐 Rust MAX_SESSIONS=10）
+MAX_SESSIONS = 10
+
+# 本次启动的会话标识（时间戳），进程内固定
+_SESSION_ID = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+
+
+def session_id() -> str:
+    """本次启动的会话标识（如 2026-12-09_193000）。对齐 Rust logger::session_id。"""
+    return _SESSION_ID
 
 
 def _get_log_dir() -> Path:
@@ -48,6 +61,8 @@ _JSON_TOKEN_RE = re.compile(
     re.IGNORECASE)
 # 短信登录下发的短期 token（v2_ 前缀长串）
 _V2_TOKEN_RE = re.compile(r"\bv2_[A-Za-z0-9._+/=-]{6,}")
+# 扫码 ticket / qr ticket：只留前 8 位，避免完整凭证进日志（对齐 Rust qr_summary）
+_TICKET_RE = re.compile(r"\b(ticket\s*[=:]\s*|Ticket前8位=)([A-Za-z0-9._-]{8,})", re.IGNORECASE)
 # 手机号 / 邮箱
 _PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
@@ -66,6 +81,13 @@ def mask_sensitive(msg) -> str:
         text = _COOKIE_RE.sub(lambda m: m.group(1) + "***", text)
         text = _JSON_TOKEN_RE.sub(lambda m: m.group(1) + "***" + m.group(3), text)
         text = _V2_TOKEN_RE.sub("v2_***", text)
+        # ticket 只保留前 8 位；调用方已截短的（Ticket前8位=xxxx）原样保留
+        text = _TICKET_RE.sub(
+            lambda m: (m.group(1) + m.group(2)[:8] + "***")
+            if not m.group(1).startswith("Ticket前8位")
+            else m.group(0),
+            text,
+        )
         text = _PHONE_RE.sub(lambda m: m.group(1)[:3] + "****" + m.group(1)[7:], text)
         text = _EMAIL_RE.sub("***@***", text)
         return text
@@ -110,6 +132,7 @@ class Logger:
     _file_initialized = False  # 标记文件是否已初始化
     _output_mode = OutputMode.FILE  # 默认仅输出到文件
     _log_level = LogLevel.INFO  # 默认输出 INFO 及以上等级的日志
+    _dual_write = False  # 硬链接失败时退化为双写 latest
 
     # ---- 输出模式设置 ----
 
@@ -145,49 +168,54 @@ class Logger:
 
     @classmethod
     def _init_file(cls):
-        """初始化日志目录和活跃日志文件"""
+        """按会话初始化日志文件：mhy_scanner_<session_id>.log + 硬链接 latest。
+
+        对齐 Rust logger.rs::log_target：两个路径指向同一文件；硬链接失败时
+        退化为双写（cls._dual_write），保证固定入口 mhy_scanner.log 也有内容。
+        """
         try:
             log_dir = _get_log_dir()
             log_dir.mkdir(parents=True, exist_ok=True)
-            cls._log_file = str(log_dir / "mhy_scanner.log")
+            path = log_dir / f"mhy_scanner_{_SESSION_ID}.log"
+            path.touch(exist_ok=True)
+            cls._log_file = str(path)
+
+            latest = log_dir / "mhy_scanner.log"
+            try:
+                if latest.exists():
+                    latest.unlink()
+                os.link(path, latest)
+                cls._dual_write = False
+            except Exception:
+                # 文件系统不支持硬链接：退化为双写
+                cls._dual_write = True
+            cls._cleanup_old_sessions()
         except Exception:
             cls._log_file = None
+            cls._dual_write = True
 
     @classmethod
     def _rotate_file(cls):
-        """检查日志文件大小，超过 100KB 则归档（重命名为时间戳.log）"""
-        if not cls._log_file:
-            return
-        try:
-            file_path = Path(cls._log_file)
-            if file_path.exists() and file_path.stat().st_size >= MAX_LOG_SIZE:
-                timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-                archive_path = file_path.parent / f"mhy_scanner_{timestamp}.log"
-                file_path.rename(archive_path)
-                # 归档后清理过期日志
-                cls._cleanup_old_logs()
-        except Exception:
-            pass
+        """会话文件不再重命名归档（文件名即会话 ID），仅做保留份数清理。"""
+        # 兼容：单文件超过 MAX_LOG_SIZE 时仍只追加，不 rename，
+        # 否则硬链接的 latest 会指向被改名的旧文件。
+        return
 
     @classmethod
-    def _cleanup_old_logs(cls):
-        """清理超过 7 天的归档日志（仅清理带时间戳的归档文件）"""
+    def _cleanup_old_sessions(cls):
+        """只保留最近 MAX_SESSIONS 份会话日志（按文件名时间戳排序）。"""
         try:
             log_dir = _get_log_dir()
             if not log_dir.exists():
                 return
-            cutoff = datetime.datetime.now() - datetime.timedelta(days=7)
-            archive_pattern = re.compile(r"mhy_scanner_\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.log")
-            for f in log_dir.iterdir():
-                if not f.is_file():
-                    continue
-                # 只清理归档文件（跳过活跃的 mhy_scanner.log）
-                if not archive_pattern.match(f.name):
-                    continue
+            pattern = re.compile(r"mhy_scanner_\d{4}-\d{2}-\d{2}_\d{6}\.log")
+            files = sorted(
+                f for f in log_dir.iterdir()
+                if f.is_file() and pattern.match(f.name)
+            )
+            for old in files[:max(0, len(files) - MAX_SESSIONS)]:
                 try:
-                    mtime = datetime.datetime.fromtimestamp(f.stat().st_mtime)
-                    if mtime < cutoff:
-                        f.unlink()
+                    old.unlink()
                 except Exception:
                     pass
         except Exception:
@@ -206,12 +234,13 @@ class Logger:
     # ---- 核心输出 ----
 
     @classmethod
-    def _log(cls, level: str, tag: str, msg: str, console_only: bool = False):
+    def _log(cls, level: str, tag: str, msg: str, console_only: bool = False, always: bool = False):
         if not cls._enabled:
             return
-        # 级别过滤：低于当前阈值的日志不输出
+        # 级别过滤：低于当前阈值的日志不输出；always=True 的关键事件绕过过滤
+        # （对齐 Rust log_always!，保证"崩溃现象"在日志里可追溯）
         level_map = {"DEBUG": 0, "INFO": 1, "WARN": 2, "ERROR": 3}
-        if level_map.get(level, 1) < cls._log_level:
+        if not always and level_map.get(level, 1) < cls._log_level:
             return
         timestamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3]
         tag_part = f"[{tag}]" if tag != level else ""
@@ -233,20 +262,25 @@ class Logger:
 
     @classmethod
     def _write_file(cls, line: str):
-        """写入日志文件（写入前检查文件大小，超限自动归档）
-        
-        首次写入时懒初始化日志目录和文件路径。
-        """
+        """写入会话日志文件（+ 硬链接 latest / 降级双写）。"""
         try:
             if not cls._file_initialized:
                 cls._init_file()
                 cls._file_initialized = True
-            cls._rotate_file()
             if cls._log_file:
                 with open(cls._log_file, "a", encoding="utf-8") as f:
                     f.write(line + "\n")
+                if cls._dual_write:
+                    latest = _get_log_dir() / "mhy_scanner.log"
+                    with open(latest, "a", encoding="utf-8") as f:
+                        f.write(line + "\n")
         except Exception:
             pass
+
+    @classmethod
+    def log_always(cls, tag: str, msg: str, level: str = "INFO"):
+        """关键事件：不受日志等级过滤，始终写入。对齐 Rust logger::log_always。"""
+        cls._log(level, tag, msg, always=True)
 
     @classmethod
     def debug(cls, tag: str, msg: str):
@@ -377,6 +411,11 @@ def platform_log(msg: str, level: int = LogLevel.INFO):
 
 def config_editor_log(msg: str, level: int = LogLevel.INFO):
     Logger.config_editor(msg, level)
+
+def always_log(msg: str, tag: str = "App", level: str = "INFO"):
+    """关键事件强制落盘（绕过等级过滤），用于崩溃/扫码分支可追溯。"""
+    Logger.log_always(tag, msg, level)
+
 
 def debug(msg: str):
     Logger.debug("DEBUG", msg)

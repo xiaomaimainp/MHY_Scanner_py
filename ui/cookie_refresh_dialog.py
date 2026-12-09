@@ -14,10 +14,260 @@ from PyQt6.QtCore import Qt, pyqtSignal, QObject, QThread, QTimer, QUrl
 from PyQt6.QtGui import QPixmap, QImage
 
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWebEngineCore import QWebEngineProfile, QWebEngineSettings, QWebEnginePage
+from PyQt6.QtWebEngineCore import (
+    QWebEngineProfile, QWebEngineSettings, QWebEnginePage, QWebEngineScript,
+)
 
 from core.logger import qr_log, bili_log, douyin_log, cookie_log, LogLevel
 from ui import theme
+
+
+# 页面脚本执行前注入的抓码 hook（对齐 Rust webview.rs::DOUYIN_HOOK_JS）。
+# 相比 loadFinished 之后 runJavaScript，DocumentCreation 注入不会漏掉页面早期
+# 发出的 get_qrcode；同时负责隐藏窗口可见性伪装、主动点登录按钮和 DOM 兜底抓码。
+_DOUYIN_HOOK_JS = r"""(function(){
+  if (window.__mhyDouyinHooked) return '1';
+  window.__mhyDouyinHooked = true;
+  // 离屏 WebView 的 visibilityState 可能是 hidden，站点会据此暂停二维码渲染。
+  try {
+    Object.defineProperty(document, 'visibilityState', { get:function(){ return 'visible'; }, configurable:true });
+    Object.defineProperty(document, 'hidden', { get:function(){ return false; }, configurable:true });
+  } catch (e) {}
+  window.__mhyCapture = { qr:'', state:'wait', diag:'', clicks:0 };
+  var inspect = function(url, text){
+    if (!url || !text || text.charAt(0) !== '{') return;
+    if (url.indexOf('get_qrcode') >= 0) {
+      window.__mhyCapture.diag = 'get_qrcode 响应 len=' + text.length;
+      try {
+        var j = JSON.parse(text);
+        var d = j && j.data ? j.data : j;
+        window.__mhyCapture.diag = 'get_qrcode keys=' + Object.keys(d || {}).join(',');
+        var q = d && (d.qrcode || d.qr_code || d.qrCode || d.qrcode_base64
+                      || d.qrUrl || d.qr_url || d.image);
+        if (typeof q === 'string' && q.length > 200) {
+          window.__mhyCapture.qr = q.indexOf('data:image/') === 0
+            ? q : ('data:image/png;base64,' + q);
+          window.__mhyCapture.state = 'wait';
+          window.__mhyCapture.diag = 'get_qrcode 抓到二维码 len=' + q.length;
+        }
+      } catch (e) { window.__mhyCapture.diag = 'get_qrcode 解析失败: ' + e; }
+    } else if (url.indexOf('check_qrconnect') >= 0) {
+      try {
+        var j2 = JSON.parse(text);
+        var d2 = j2 && j2.data ? j2.data : j2;
+        if (d2 && d2.status !== undefined) {
+          var s = String(d2.status).toLowerCase();
+          if (s === '2' || s === 'scanned') window.__mhyCapture.state = 'scanned';
+          else if (s === '3' || s === 'confirmed') window.__mhyCapture.state = 'success';
+          else if (s === '4' || s === '5' || s === 'expired') window.__mhyCapture.state = 'expired';
+        }
+      } catch (e) {}
+    }
+  };
+  var origOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function(m, u){
+    this.__mhyUrl = String(u || '');
+    return origOpen.apply(this, arguments);
+  };
+  var origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.send = function(){
+    this.addEventListener('load', function(){
+      try { inspect(this.__mhyUrl, this.responseText); } catch (e) {}
+    });
+    return origSend.apply(this, arguments);
+  };
+  if (window.fetch) {
+    var origFetch = window.fetch;
+    window.fetch = function(input){
+      var u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+      return origFetch.apply(this, arguments).then(function(resp){
+        if (u.indexOf('get_qrcode') >= 0 || u.indexOf('check_qrconnect') >= 0) {
+          try { resp.clone().text().then(function(t){ inspect(u, t); }); } catch (e) {}
+        }
+        return resp;
+      });
+    };
+  }
+  // DOM 兜底：登录弹窗把二维码渲染成 <img>，跨域图用 fetch->blob 转 data URL。
+  var QR_SELS = [
+    "img[aria-label*='二维码']", "img[alt*='二维码']",
+    "[class*='qrcode'] img", "[class*='qr-code'] img", "[class*='qr_code'] img",
+    "[id*='login'] img[src^='data:image']", "[class*='login'] img[src^='data:image']",
+    "img[src^='data:image']"
+  ];
+  // 黑白方块检测：避免把抖音 logo / 头像当成二维码。
+  function looksLikeQr(dataUrl, cb){
+    try {
+      var img = new Image();
+      img.onload = function(){
+        try {
+          var side = 64, total = side * side;
+          var c = document.createElement('canvas');
+          c.width = side; c.height = side;
+          var ctx = c.getContext('2d');
+          ctx.drawImage(img, 0, 0, side, side);
+          var px = ctx.getImageData(0, 0, side, side).data;
+          var dark = 0, colored = 0;
+          for (var i = 0; i < px.length; i += 4) {
+            var r = px[i], g = px[i+1], b = px[i+2];
+            if (Math.max(r,g,b) - Math.min(r,g,b) > 40) colored++;
+            if ((r+g+b)/3 < 110) dark++;
+          }
+          var cr = colored / total, dr = dark / total;
+          window.__mhyCapture.diag = '像素检测: 彩色=' + cr.toFixed(2) + ' 黑=' + dr.toFixed(2);
+          cb(cr < 0.15 && dr > 0.15 && dr < 0.6);
+        } catch (e) { cb(false); }
+      };
+      img.onerror = function(){ cb(false); };
+      img.src = dataUrl;
+    } catch (e) { cb(false); }
+  }
+  function acceptQr(dataUrl){
+    looksLikeQr(dataUrl, function(ok){
+      if (ok) {
+        window.__mhyCapture.qr = dataUrl;
+        window.__mhyCapture.state = 'wait';
+      }
+    });
+  }
+  function emitQrFromImg(el){
+    if (!el) return false;
+    var src = el.getAttribute('src') || '';
+    var w = el.naturalWidth || el.width || 0, h = el.naturalHeight || el.height || 0;
+    if (w < 100 || h < 100) return false;  // 40px 的是 logo，跳过
+    window.__mhyCapture.diag = 'img w=' + w + ' h=' + h + ' src=' + src.slice(0,60);
+    if (src.indexOf('data:image') === 0 && src.length > 500) { acceptQr(src); return true; }
+    if (src.indexOf('http') === 0 && (el.naturalWidth || 0) >= 80) {
+      try {
+        fetch(src, {credentials:'omit'}).then(function(r){ return r.blob(); }).then(function(blob){
+          var fr = new FileReader();
+          fr.onload = function(){
+            if (typeof fr.result === 'string' && fr.result.length > 500) acceptQr(fr.result);
+          };
+          fr.readAsDataURL(blob);
+        }).catch(function(e){ window.__mhyCapture.diag = 'fetch err: ' + e; });
+      } catch (e) {}
+    }
+    return false;
+  }
+  function deepQuery(sel, root, out){
+    root = root || document; out = out || [];
+    try {
+      var found = root.querySelectorAll(sel);
+      for (var i = 0; i < found.length; i++) out.push(found[i]);
+    } catch (e) {}
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+      if (all[j].shadowRoot) deepQuery(sel, all[j].shadowRoot, out);
+      if (all[j].tagName === 'IFRAME') {
+        try {
+          var doc = all[j].contentDocument;
+          if (doc && doc.querySelectorAll) deepQuery(sel, doc, out);
+        } catch (e) {}
+      }
+    }
+    return out;
+  }
+  window.__mhyScanQr = function(){
+    if (window.__mhyCapture.qr) return;
+    try {
+      var imgs = document.querySelectorAll('img');
+      window.__mhyCapture.diag = 'url=' + location.href.slice(0,90)
+        + ' | imgs=' + imgs.length
+        + ' | frames=' + document.querySelectorAll('iframe').length
+        + ' | title=' + (document.title || '').slice(0,30);
+      var seen = [];
+      for (var i = 0; i < QR_SELS.length; i++) {
+        var nodes = deepQuery(QR_SELS[i]);
+        for (var k = 0; k < nodes.length; k++) {
+          if (seen.indexOf(nodes[k]) >= 0) continue;
+          seen.push(nodes[k]);
+          emitQrFromImg(nodes[k]);
+        }
+      }
+    } catch (e) { window.__mhyCapture.diag = 'scan err: ' + e; }
+  };
+  // 主动点登录按钮：/user/self 不总会自己弹出扫码框，必须真实点击。
+  window.__mhyLastClick = { key:'', at:0 };
+  function isVisible(el){
+    if (!el) return false;
+    var r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    var st = window.getComputedStyle(el);
+    return st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+  }
+  function loginPanelOpen(){
+    // 首页预渲染了隐藏的登录弹窗 DOM，必须查可见性，否则会误判已打开。
+    var panel = document.querySelector('#douyin_login_comp_scan_code_container')
+      || document.querySelector('[class*="login-modal"]')
+      || document.querySelector('[class*="loginModal"]');
+    if (isVisible(panel)) return true;
+    var nodes = document.querySelectorAll('div,section');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!isVisible(el)) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width < 320 || r.height < 100) continue;
+      var txt = String(el.innerText || '');
+      if (/扫码登录/.test(txt) && /验证码登录/.test(txt)) return true;
+    }
+    return false;
+  }
+  window.__mhyClickLogin = function(){
+    if (window.__mhyCapture.qr) return;
+    if (loginPanelOpen()) {
+      window.__mhyCapture.diag = 'login panel open (waiting qr)';
+      return;
+    }
+    var now = Date.now();
+    if (now - window.__mhyLastClick.at < 5000) return;  // 防止反复开关弹窗
+    function realClick(el){
+      try {
+        var r = el.getBoundingClientRect();
+        var o = { bubbles:true, cancelable:true, view:window, button:0,
+                  clientX:r.left+r.width/2, clientY:r.top+r.height/2 };
+        el.dispatchEvent(new PointerEvent('pointerdown', o));
+        el.dispatchEvent(new MouseEvent('mousedown', o));
+        el.dispatchEvent(new PointerEvent('pointerup', o));
+        el.dispatchEvent(new MouseEvent('mouseup', o));
+        el.dispatchEvent(new MouseEvent('click', o));
+      } catch (e) {}
+      el.click();
+    }
+    var sels = ['[data-e2e="login-button"]', '[data-e2e="login"]'];
+    for (var i = 0; i < sels.length; i++) {
+      var el = document.querySelector(sels[i]);
+      if (el && isVisible(el)) {
+        realClick(el);
+        window.__mhyLastClick = { key:sels[i], at:now };
+        window.__mhyCapture.clicks++;
+        window.__mhyCapture.diag = 'realClick sel:' + sels[i];
+        return;
+      }
+    }
+    var nodes = deepQuery('button,div,span,a');
+    for (var j = 0; j < nodes.length; j++) {
+      var t = (nodes[j].innerText || '').trim();
+      var r = nodes[j].getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || r.top >= 140) continue;
+      if (t === '登录' || t === '登录/注册' || t === '登录后免费畅享') {
+        realClick(nodes[j]);
+        window.__mhyLastClick = { key:'text:'+t, at:now };
+        window.__mhyCapture.clicks++;
+        window.__mhyCapture.diag = 'realClick text:' + t;
+        return;
+      }
+    }
+    window.__mhyCapture.diag = 'no login btn found';
+  };
+  // 统一入口：Python 每次轮询主动调用，页面定时器只是双保险。
+  window.__mhyTick = function(){
+    window.__mhyScanQr();
+    window.__mhyClickLogin();
+  };
+  setInterval(window.__mhyTick, 1000);
+  return 'ok';
+})()"""
 
 
 # ==================== 轮询 Worker ====================
@@ -188,6 +438,12 @@ class CookieRefreshDialog(QDialog):
         self._douyin_login_started = 0.0  # 开始时间戳，用于超时检测
         self._douyin_qr_seen = False       # 是否已从官方页面截获二维码
         self._douyin_qr_state = "wait"     # wait / scanned / success / expired
+        self._douyin_stale_cookie_logged = False  # 残留 Cookie 忽略日志只打一次
+        self._douyin_diag_ticks = 0       # 抓码诊断计数（每轮刷新重置）
+        self._douyin_last_diag = ""       # 上一次页面侧诊断，变化才打日志
+        self._douyin_profile = None       # 独立登录 profile（用于清 WebView cookie）
+        self._douyin_retired_profiles = []  # 已销毁 view 的 profile，等 view 释放后再清
+        self._douyin_closing = False      # 窗口销毁中：在途 JS 回调一律丢弃，防"点确定崩溃"
 
         self._qr_generation = 0  # 每次刷新递增，丢弃上一次刷新迟到的信号
         self._init_ui()
@@ -301,7 +557,10 @@ class CookieRefreshDialog(QDialog):
 
         self.confirm_btn = QPushButton("确认")
         self.confirm_btn.setObjectName("scanButton")
-        self.confirm_btn.clicked.connect(self.accept)
+        # 不直接接 accept()：QDialog.accept() 走 done()/hide()，不触发 closeEvent，
+        # 离屏 WebView 的定时任务/在途 JS 回调会在对话框销毁后落地 → "点确定崩溃"。
+        # 先走安全收尾（generation++ / closing / 停 worker / 销毁 WebView）再 accept。
+        self.confirm_btn.clicked.connect(self._on_confirm)
         btn_layout.addWidget(self.confirm_btn)
         layout.addLayout(btn_layout)
         
@@ -321,6 +580,9 @@ class CookieRefreshDialog(QDialog):
         self.cancel_btn.setEnabled(False)
         self._stop_polling()
         self._stop_douyin_web_login()
+        # 切平台/重开时销毁旧离屏 view：持久化 profile 会残留旧 sessionid，
+        # 且复用 view 第二次 load 同一 URL 不会完整重载导致 hook 不注入。
+        self._destroy_douyin_web_view()
         self.refresh_btn.setEnabled(True)
         self.progress_bar.hide()
         # 两个平台都只显示原生二维码标签；抖音 WebView 永远在后台驱动
@@ -359,6 +621,13 @@ class CookieRefreshDialog(QDialog):
 
     # ==================== 抖音 WebEngine 二维码刷新 ====================
     def _do_douyin_refresh(self):
+        # generation 防重入（对齐 Rust DY_QR_GENERATION）：每次刷新/切平台递增，
+        # 旧轮次的 runJavaScript 回调、cookieAdded 信号、定时器全部按 gen 丢弃，
+        # 避免旧窗口延迟事件覆盖新二维码 / 销毁后回调触发崩溃。
+        self._qr_generation += 1
+        gen = self._qr_generation
+        self._douyin_closing = False
+
         self.refresh_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
         self.progress_bar.show()
@@ -367,18 +636,36 @@ class CookieRefreshDialog(QDialog):
         self._douyin_login_done = False
         self._douyin_cookies.clear()
         self._douyin_login_started = _time.time()
-        douyin_log("开始刷新抖音 Cookie（WebEngine 浏览器模式）")
+        # 关键：上一轮抓到码后这些标志一直是 True，不重置的话第二次即使抓到新码
+        # 也会被 `not self._douyin_qr_seen` 挡掉，日志里就表现为「hook 注入了但不出码」。
+        self._douyin_qr_seen = False
+        self._douyin_qr_state = "wait"
+        self._douyin_stale_cookie_logged = False
+        self._douyin_diag_ticks = 0
+        self._douyin_last_diag = ""
+        # 本轮必须先抓到新二维码才承认 cookie store 里的登录态（对齐 Rust
+        # stale_cookie_logged 兜底），否则旧 sessionid 会让窗口一打开就"登录成功"秒退。
+        self._douyin_gen = gen  # 本轮 gen，供在途 JS 回调/定时器校验
+        douyin_log(f"开始刷新抖音 Cookie（WebEngine 浏览器模式, gen={gen}）")
 
-        # 初始化 WebEngine（如果尚未初始化）
+        # 每次刷新都重建干净的 WebView（对齐 Rust reset_douyin_login_profile）：
+        # 复用同一个 QWebEngineView 第二次 load 相同 URL 时，页面不会完整重载，
+        # loadFinished 不再触发 → hook 不重新注入；profile 里的残留 sessionid 还会
+        # 让页面判定"已登录"不弹登录框 —— 两种都会导致第二次起抓不到二维码。
+        self._destroy_douyin_web_view()
         self._setup_douyin_web_view()
+
+        # 清配置文件 cookie；WebView 用全新 off-the-record profile，天然无残留，
+        # 不再对旧 profile 调 deleteAllCookies（异步删除会清掉页面刚种的游客 cookie）
+        self._clear_douyin_login_cookies()
 
         # 加载抖音「我的」页面：官方前端自己会渲染登录弹窗并调用 get_qrcode / check_qrconnect，
         # 我们只拦截响应拿二维码，不自己构造 passport 请求（避免 error_code 22 非法应用）
-        self._douyin_qr_seen = False
         self._douyin_qr_state = "wait"
         self.qr_label.clear()
         self.qr_label.setText("正在获取抖音二维码...")
         self.qr_label.setPixmap(QPixmap())
+        douyin_log(f"加载抖音登录页 /user/self (gen={gen})")
         self._web_view.load(QUrl("https://www.douyin.com/user/self"))
 
         # 定时读取官方二维码（1.1 秒）+ 检测登录成功（1.5 秒检查 cookie）
@@ -396,8 +683,11 @@ class CookieRefreshDialog(QDialog):
         if self._web_view is not None:
             return
         # --- 伪装成正常 Chrome 浏览器，避免被抖音识别为非法应用 ---
-        # 使用独立 profile，避免污染默认 profile 的 cookie / 设置
-        profile = QWebEngineProfile("douyin_login", self)
+        # off-the-record profile（不传名字）：cookie 只在内存，随 view 销毁而清空。
+        # 原来用固定名字 "douyin_login" 的持久化 profile，重建时会从磁盘读回旧
+        # sessionid → 页面判定已登录不弹登录框。对齐 Rust 每次刷新重置 profile 目录。
+        profile = QWebEngineProfile(self)
+        self._douyin_profile = profile  # 保存引用，供 _destroy 时断开信号
         # 关键：用真实桌面 Chrome UA（去掉 QtWebEngine 标识），降低被判「非法应用」的概率
         profile.setHttpUserAgent(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -421,6 +711,21 @@ class CookieRefreshDialog(QDialog):
         self._web_view.setMinimumSize(260, 260)
         self._web_page_layout.addWidget(self._web_view)
 
+        # 关键：把抓码 hook 作为初始化脚本注册到 profile，在 DocumentCreation 注入
+        # （页面自己的 JS 执行之前）。对齐 Rust webview.rs 的 .initialization_script。
+        # 之前只在 loadFinished 后 runJavaScript 注入，会漏掉页面早期发出的 get_qrcode，
+        # 表现为"第一次能出码、之后抓不到"——这正是日志里 hook 每次都注入却没码的原因。
+        hook_script = QWebEngineScript()
+        hook_script.setName("douyin_qr_hook")
+        hook_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        # 必须在 MainWorld：JS World(默认 id=1) 有独立的 window/XHR 原型，
+        # hook 不到页面自己的 XMLHttpRequest/fetch。
+        hook_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        hook_script.setRunsOnSubFrames(True)
+        hook_script.setSourceCode(_DOUYIN_HOOK_JS)
+        profile.scripts().insert(hook_script)
+        douyin_log("抖音抓码 hook 已注册为 DocumentCreation 初始化脚本 (MainWorld)")
+
         # 监控 cookie 变化，收集所有 douyin 相关 cookie
         store = profile.cookieStore()
         store.cookieAdded.connect(self._on_douyin_web_cookie_added)
@@ -434,76 +739,36 @@ class CookieRefreshDialog(QDialog):
         参考 douflow 的做法：让抖音自己的前端发请求（带正确的 aid/bdms 签名），
         我们只读响应里的 Base64 二维码和扫码状态，不自己构造 passport 请求。
         """
-        hook_js = (
-            "(function(){"
-            "if (window.__dfQrHooked) return '1';"
-            "window.__dfQrHooked = true;"
-            "window.__dfCapturedQr = '';"
-            "window.__dfCapturedSt = 'wait';"
-            "var inspect = function(url, text){"
-            "  if (!url || !text || text.charAt(0) !== '{') return;"
-            "  if (url.indexOf('get_qrcode') >= 0) {"
-            "    try {"
-            "      var j = JSON.parse(text);"
-            "      var d = j && j.data ? j.data : j;"
-            "      if (d && typeof d.qrcode === 'string' && d.qrcode.length > 500) {"
-            "        window.__dfCapturedQr = d.qrcode.indexOf('data:image/') === 0"
-            "          ? d.qrcode : ('data:image/png;base64,' + d.qrcode);"
-            "        window.__dfCapturedSt = 'wait';"
-            "      }"
-            "    } catch(e) {}"
-            "  } else if (url.indexOf('check_qrconnect') >= 0) {"
-            "    try {"
-            "      var j2 = JSON.parse(text);"
-            "      var d2 = j2 && j2.data ? j2.data : j2;"
-            "      if (d2 && d2.status !== undefined) {"
-            "        var s = String(d2.status).toLowerCase();"
-            "        if (s === '2' || s === 'scanned') window.__dfCapturedSt = 'scanned';"
-            "        else if (s === '3' || s === 'confirmed') window.__dfCapturedSt = 'success';"
-            "        else if (s === '4' || s === '5' || s === 'expired') window.__dfCapturedSt = 'expired';"
-            "      }"
-            "    } catch(e) {}"
-            "  }"
-            "};"
-            "var origOpen = XMLHttpRequest.prototype.open;"
-            "XMLHttpRequest.prototype.open = function(m,u){ this.__dfUrl = String(u||''); return origOpen.apply(this, arguments); };"
-            "var origSend = XMLHttpRequest.prototype.send;"
-            "XMLHttpRequest.prototype.send = function(){"
-            "  this.addEventListener('load', function(){ try { inspect(this.__dfUrl, this.responseText); } catch(e){} });"
-            "  return origSend.apply(this, arguments);"
-            "};"
-            "if (window.fetch) {"
-            "  var origFetch = window.fetch;"
-            "  window.fetch = function(input, init){"
-            "    var u = typeof input === 'string' ? input : (input && input.url ? input.url : '');"
-            "    return origFetch.apply(this, arguments).then(function(resp){"
-            "      if (u.indexOf('get_qrcode') >= 0 || u.indexOf('check_qrconnect') >= 0) {"
-            "        try { resp.clone().text().then(function(t){ inspect(u, t); }); } catch(e){}"
-            "      }"
-            "      return resp;"
-            "    });"
-            "  };"
-            "}"
-            "return 'ok';"
-            "})()"
-        )
+        # 初始化脚本已在 DocumentCreation 注入；这里只是同一份 JS 的兜底重放，
+        # 内部 __mhyDouyinHooked 守卫保证不会重复包裹 XHR/fetch。
         try:
-            self._web_view.page().runJavaScript(hook_js)
+            self._web_view.page().runJavaScript(_DOUYIN_HOOK_JS)
         except Exception:
             pass
 
     def _poll_douyin_qr(self):
         """读取拦截到的官方二维码/状态，显示到原生 QLabel（WebView 仍在后台驱动登录）。"""
-        if self._douyin_login_done or self._web_view is None:
+        if (
+            self._douyin_login_done or self._douyin_closing
+            or self._web_view is None
+            or getattr(self, "_douyin_gen", -1) != self._qr_generation
+        ):
             return
+        # 主动驱动一次抓码/点击（离屏 WebView 的页面定时器会被 Chromium 节流），
+        # 再读回 __mhyCapture。对齐 Rust webview.rs 的 capture_js。
         script = (
             "(function(){"
             "try {"
+            "  if (window.__mhyTick) window.__mhyTick();"
+            "  var c = window.__mhyCapture || {};"
             "  var bodyText = document.body ? (document.body.innerText || '') : '';"
-            "  var st = window.__dfCapturedSt || 'wait';"
+            "  var st = c.state || 'wait';"
             "  if (bodyText.indexOf('已扫码') >= 0 || bodyText.indexOf('请在手机上确认') >= 0) st = 'scanned';"
             "  else if (bodyText.indexOf('二维码已失效') >= 0 || bodyText.indexOf('已过期') >= 0) st = 'expired';"
-            "  return JSON.stringify({ st: st, src: window.__dfCapturedQr || '' });"
+            "  return JSON.stringify({ st: st, src: c.qr || '', diag: c.diag || '',"
+            "    hooked: !!window.__mhyDouyinHooked, clicks: c.clicks || 0,"
+            "    href: ((location && location.href) || '').slice(0,120),"
+            "    ready: (document && document.readyState) || '' });"
             "} catch(e) { return ''; }"
             "})()"
         )
@@ -514,6 +779,9 @@ class CookieRefreshDialog(QDialog):
 
     def _on_douyin_qr_captured(self, raw):
         """处理拦截结果：显示二维码 / 更新扫码提示 / 成功时收割 Cookie。"""
+        # 窗口销毁中或上一轮刷新迟到的回调：直接丢弃，避免操作已销毁的控件
+        if self._douyin_closing or getattr(self, "_douyin_gen", -1) != self._qr_generation:
+            return
         try:
             text = raw.strip() if isinstance(raw, str) else ""
             if text.startswith('"') and text.endswith('"'):
@@ -526,6 +794,35 @@ class CookieRefreshDialog(QDialog):
             return
         src = parsed.get("src", "") or ""
         st = parsed.get("st", "wait") or "wait"
+        diag = parsed.get("diag", "") or ""
+        clicks = parsed.get("clicks", 0) or 0
+        hooked = parsed.get("hooked", False)
+
+        # 抓不到码时把页面侧诊断打出来，下次日志能直接看出卡在哪一步。
+        # 每 10 tick 补一次心跳：页面长时间停在 loading 时 diag 不变，
+        # 旧逻辑只在前 12 tick 打日志，之后 19 秒空白看起来像卡死。
+        self._douyin_diag_ticks += 1
+        elapsed = _time.time() - getattr(self, "_douyin_login_started", _time.time())
+        if (
+            not src
+            and hooked
+            and (
+                self._douyin_diag_ticks <= 12
+                or self._douyin_diag_ticks % 10 == 0
+                or diag != self._douyin_last_diag
+            )
+        ):
+            self._douyin_last_diag = diag
+            douyin_log(
+                f"抓码诊断 (gen={self._qr_generation}, tick={self._douyin_diag_ticks}, "
+                f"已用{elapsed:.1f}s, clicks={clicks}, "
+                f"ready={parsed.get('ready', '')}): {diag[:160]}"
+            )
+        elif not hooked and self._douyin_diag_ticks <= 3:
+            douyin_log(
+                f"抓码 hook 未生效 (gen={self._qr_generation}, 已用{elapsed:.1f}s) "
+                f"href={parsed.get('href', '')}"
+            )
 
         # 二维码：Base64 PNG 直接显示到原生 QLabel，WebView 切到后台继续驱动官方轮询
         if src.startswith("data:image/") and len(src) > 1000 and not self._douyin_qr_seen:
@@ -543,6 +840,10 @@ class CookieRefreshDialog(QDialog):
                     self.qr_label.setPixmap(pix)
                     self._qr_stack.setCurrentIndex(0)
                     self._douyin_qr_seen = True
+                    douyin_log(
+                        f"抓到官方二维码并显示 (gen={self._qr_generation}, "
+                        f"用时{_time.time() - self._douyin_login_started:.1f}s)"
+                    )
                     self.progress_bar.hide()
                     # 二维码已出，恢复「刷新Cookie」：过期后可点它重新获取
                     self.refresh_btn.setEnabled(True)
@@ -568,6 +869,8 @@ class CookieRefreshDialog(QDialog):
 
     def _on_douyin_web_cookie_added(self, cookie):
         """收集 WebEngine 浏览器中设置的所有 cookie"""
+        if self._douyin_closing or getattr(self, "_douyin_gen", -1) != self._qr_generation:
+            return
         try:
             name = bytes(cookie.name()).decode("utf-8", errors="replace")
             value = bytes(cookie.value()).decode("utf-8", errors="replace")
@@ -576,6 +879,15 @@ class CookieRefreshDialog(QDialog):
             pass
 
     def _on_douyin_web_load_finished(self, ok: bool):
+        if (
+            self._douyin_closing
+            or self._douyin_login_done
+            or getattr(self, "_douyin_gen", -1) != self._qr_generation
+        ):
+            # 已登录成功后页面还会跳一次并完成加载，此时再重放 hook / 打日志
+            # 只会让人误以为登录流程没结束，直接丢弃。
+            return
+        douyin_log(f"抖音页面加载完成 ok={ok} (gen={self._qr_generation})")
         if not ok:
             douyin_log("抖音登录页面加载失败", level=LogLevel.ERROR)
             self.status_label.setText("页面加载失败，尝试游客Cookie...")
@@ -583,8 +895,9 @@ class CookieRefreshDialog(QDialog):
             self._stop_douyin_web_login()
             self._do_tourist_fallback()
             return
-        # 每次页面加载完成都重新注入钩子（页面导航会清空 window 上的注入）
+        # 初始化脚本已在页面脚本前注入；这里重放同一份 JS 作为 SPA 导航兜底。
         self._inject_douyin_qr_interceptor()
+        douyin_log("抖音抓码 hook 兜底重放完成")
         # 检查页面内容是否返回了反爬错误 JSON
         try:
             self._web_view.page().runJavaScript(
@@ -596,6 +909,8 @@ class CookieRefreshDialog(QDialog):
 
     def _on_douyin_page_content(self, text: str):
         """检查页面内容是否包含反爬/非法应用错误"""
+        if self._douyin_closing or getattr(self, "_douyin_gen", -1) != self._qr_generation:
+            return
         if not text:
             self._check_douyin_web_login()
             return
@@ -613,7 +928,7 @@ class CookieRefreshDialog(QDialog):
 
     def _check_douyin_web_login(self):
         """定时检查是否已登录成功（sessionid / sessionid_ss 出现）"""
-        if self._douyin_login_done:
+        if self._douyin_login_done or self._douyin_closing:
             return
 
         # 5 分钟超时，兜底游客 Cookie
@@ -629,7 +944,18 @@ class CookieRefreshDialog(QDialog):
         )
 
         if has_session:
-            self._on_douyin_web_login_success()
+            if not self._douyin_qr_seen:
+                # 对齐 Rust：本轮必须先抓到新二维码才承认 cookie store 里的登录态。
+                # 否则 WebView profile 里残留的旧 sessionid 会让窗口一创建就
+                # "登录成功"秒退，用户看到的就是"没码 + 旧 Cookie 又被写回配置"。
+                self._douyin_stale_cookie_logged = True
+                douyin_log(
+                    "检测到残留登录 Cookie，但本轮尚未抓到新二维码，忽略并继续等待",
+                    level=LogLevel.WARN,
+                )
+                self._clear_douyin_login_cookies()  # 再清一次（profile 可能从磁盘重载旧 Cookie）
+            else:
+                self._on_douyin_web_login_success()
         # 未登录时的提示统一由 _on_douyin_qr_captured 管理，避免两处抢着写同一标签造成文字重合
 
     def _on_douyin_web_login_success(self):
@@ -674,6 +1000,78 @@ class CookieRefreshDialog(QDialog):
             self.status_label.setText(msg)
             self.status_label.setStyleSheet(f"color: {theme.WARNING};")
             douyin_log(msg, level=LogLevel.WARN)
+
+    def _destroy_douyin_web_view(self):
+        """销毁离屏 WebView，下次刷新会新建 off-the-record profile（干净无残留）。
+
+        对齐 Rust cancel_douyin_qr / 关窗：先断 cookieAdded 信号、停 view，再删除，
+        避免销毁过程中的信号回调触碰已释放对象。
+        """
+        if self._web_view is None:
+            return
+        view = self._web_view
+        profile = self._douyin_profile
+        try:
+            if profile is not None:
+                try:
+                    profile.cookieStore().cookieAdded.disconnect(
+                        self._on_douyin_web_cookie_added
+                    )
+                except Exception:
+                    pass
+            try:
+                view.loadFinished.disconnect(self._on_douyin_web_load_finished)
+            except Exception:
+                pass
+            view.stop()
+        except Exception:
+            pass
+        # 从布局里移除并销毁旧 view（deleteLater 走事件循环，安全）
+        try:
+            view.setParent(None)
+            view.deleteLater()
+        except Exception:
+            pass
+        # profile 必须比 page 活得久：否则 deleteLater 还没执行，profile 先被 GC，
+        # Qt 会报 "Release of profile requested but WebEnginePage still not deleted"。
+        if profile is not None:
+            self._douyin_retired_profiles.append(profile)
+            try:
+                view.destroyed.connect(
+                    lambda *args, p=profile: self._release_douyin_profile(p)
+                )
+            except Exception:
+                pass
+        self._web_view = None
+        self._douyin_profile = None
+        self._douyin_cookies.clear()
+
+    def _release_douyin_profile(self, profile):
+        """旧 WebView 真正销毁后再放开它的 profile 引用。"""
+        try:
+            self._douyin_retired_profiles.remove(profile)
+        except (ValueError, AttributeError):
+            pass
+
+    def _clear_douyin_login_cookies(self):
+        """清配置文件 cookie（取流用）。
+
+        WebView 侧已改为 off-the-record profile，每次刷新重建即天然干净，
+        无需再 deleteAllCookies（异步删除会误清页面刚种的游客 cookie ttwid/msToken，
+        导致 get_qrcode 发不出去、第二次起抓不到码）。
+        """
+        cleared = []
+        self._douyin_cookies.clear()
+        try:
+            from core.config import ConfigManager
+            cfg = ConfigManager()
+            if cfg._config.douyin_cookie:
+                cfg.update_douyin_cookie("")
+                cleared.append("配置文件")
+        except Exception as e:
+            douyin_log(f"清除配置文件 cookie 失败: {e}", level=LogLevel.WARN)
+        if cleared:
+            douyin_log(f"已清除抖音登录 Cookie（{' + '.join(cleared)}），避免旧 sessionid 秒退")
 
     def _stop_douyin_web_login(self):
         """停止 WebEngine 登录检测"""
@@ -981,11 +1379,36 @@ class CookieRefreshDialog(QDialog):
         douyin_log(msg, level=LogLevel.ERROR)
 
     # ==================== 取消 & 关闭 ====================
+    def _on_confirm(self):
+        """点「确认」时的安全收尾：先停所有在途回调，再 accept。
+
+        对齐 Rust catch_unwind + 串行锁的思路：在控件销毁前先让所有
+        runJavaScript 回调 / cookieAdded 信号 / 定时器失效，避免它们
+        在窗口销毁过程中触碰已释放的 C++ 对象（即"点确定崩溃"）。
+        """
+        if self._douyin_closing:
+            return
+        self._qr_generation += 1
+        self._douyin_closing = True
+        self._stop_polling()
+        self._stop_douyin_web_login()
+        if self._web_page_widget is not None:
+            try:
+                self._web_page_widget.close()
+                self._web_page_widget.deleteLater()
+            except Exception as e:
+                douyin_log(f"确认时关闭离屏 WebView 异常: {e}", level=LogLevel.WARN)
+            self._web_page_widget = None
+            self._web_view = None
+        self.accept()
+
     def _on_cancel(self):
         """取消当前操作"""
         self._qr_generation += 1  # 让在途二维码信号失效
         self._stop_polling()
         self._stop_douyin_web_login()
+        if self._current_platform == 0:
+            self._destroy_douyin_web_view()  # 抖音：销毁离屏 view，下次刷新重建
         self.cancel_btn.setEnabled(False)
         self.refresh_btn.setEnabled(True)
         self.progress_bar.hide()
@@ -1000,11 +1423,21 @@ class CookieRefreshDialog(QDialog):
         self.qr_label.setText("点击下方「刷新 Cookie」获取二维码，\n扫码后自动检测登录状态")
 
     def closeEvent(self, event):
+        # 顺序很关键（对齐 Rust generation 取消）：
+        # 1) 先递增 generation + 置 closing，让所有在途 runJavaScript 回调/
+        #    cookieAdded 信号下一次检查就丢弃，不再触碰正在销毁的控件。
+        # 2) 停定时器 / worker；3) 最后才销毁离屏 WebView 窗口。
+        # 旧顺序是先 stop 再 deleteLater，在途回调会在控件销毁后落地 → 点确定崩溃。
+        self._qr_generation += 1
+        self._douyin_closing = True
         self._stop_polling()
         self._stop_douyin_web_login()
         if self._web_page_widget is not None:
-            self._web_page_widget.close()
-            self._web_page_widget.deleteLater()
+            try:
+                self._web_page_widget.close()
+                self._web_page_widget.deleteLater()
+            except Exception as e:
+                douyin_log(f"关闭离屏 WebView 异常: {e}", level=LogLevel.WARN)
             self._web_page_widget = None
             self._web_view = None
         super().closeEvent(event)

@@ -37,12 +37,17 @@ from ui.room_dialog import (
     RoomItemDelegate, RoomCombo, StatusCheckWorker, fetch_avatar_bytes, AVATAR_URL_ROLE,
 )
 from ui import theme
-from api import MhyApi, GameType, ServerType, ScanRet, LoginQRCodeState, PANDA_RETCODE_QR_USED
+from api import (
+    MhyApi, GameType, ServerType, ScanRet, LoginQRCodeState,
+    PANDA_RETCODE_QR_USED, PANDA_RETCODE_QR_EXPIRED, PANDA_RETCODE_NOT_LOGIN_QR,
+    PANDA_BENIGN_RETCODES, qr_summary, ticket_from_url, biz_key_from_url,
+    is_game_login_qr,
+)
 from ui.login_window import LoginWindow
 from utils.update import restart_program
 from core.logger import (
     scanner_log, qr_log, main_log, poll_log, bili_log, gui_log,
-    platform_log, debug, info, warn, error, LogLevel,
+    platform_log, debug, info, warn, error, LogLevel, always_log,
 )
 from core.logger import Logger
 
@@ -181,6 +186,7 @@ class GameComboDelegate(QStyledItemDelegate):
         ("原神", GameType.Genshin),
         ("星穹铁道", GameType.HonkaiStarRail),
         ("绝区零", GameType.ZenlessZoneZero),
+        ("星布谷地", GameType.HYG),
     ]
 
     def __init__(self, parent=None):
@@ -257,6 +263,7 @@ class MainWindow(QMainWindow):
         GameType.Genshin: "原神",
         GameType.HonkaiStarRail: "星穹铁道",
         GameType.ZenlessZoneZero: "绝区零",
+        GameType.HYG: "星布谷地",
     }
 
     MID_HELP_TEXT = (
@@ -270,6 +277,16 @@ class MainWindow(QMainWindow):
     )
 
     CHANGELOG_HTML = f"""
+            <h3>2026-12-10</h3>
+            <ul>
+                <li>修复抖音「点确定」崩溃：先失效在途回调、停 worker、销毁离屏 WebView，再关闭窗口</li>
+                <li>扫码增加 app_id + ticket 硬门槛，过滤活动码/抽奖码误报的 -104；-104/-106/-107 分流提示并停掉后续确认</li>
+                <li>新增游戏「星布谷地」（HYG=13 / hyg_cn），补齐二维码 scan / confirm / query 全链路</li>
+                <li>抖音扫码稳定性：generation 防旧轮次回调、每次刷新重建 WebView、页面脚本执行前注入抓码 hook、主动点登录按钮与 DOM 兜底抓码</li>
+                <li>日志按会话切分 + 硬链接 latest，关键路径 always 落盘，ticket 只保留前 8 位，抓码失败带诊断与耗时</li>
+                <li>「我的平台账号」失败时清旧缓存并显示未登录；每个平台新增「注销」按钮，清 Cookie 与缓存</li>
+            </ul>
+            <hr>
             <h3>2026-12-02</h3>
             <ul>
                 <li>配置编辑器：列出 Config 目录下全部 json（config / cookie / userinfo），不再漏掉 config.json</li>
@@ -1459,27 +1476,42 @@ class MainWindow(QMainWindow):
                   → ScanPassportQRLogin + ConfirmPassportQRLogin（使用已登录账号的 stoken/mid）
         B服(崩坏3)流程：scanCheck + scanConfirm
         """
-        qr_log(f"检测到二维码: 类型={GameType(game_type_val).name}, app_id={app_id}")
+        qr_detail = (
+            f"检测到游戏二维码: game={GameType(game_type_val).name}, app_id={app_id}, "
+            f"{qr_summary(qr_data)}"
+        )
+        qr_log(qr_detail)
+        always_log(qr_detail, tag="scanner")
 
-        # 对齐 C++ parseOfficialQRCode：ticket 优先，否则 tk，或取末尾24字符
-        ticket = self._extract_ticket_from_qr(qr_data)
+        # 二次硬门槛（对齐 Rust scanner.rs::process_qr）：扫描器已挡过一次，
+        # 这里再挡一次防止其它调用方直接 emit 信号绕过。活动码含 hk4e 字样会
+        # 被关键词误判 → app_id 与端点错配 → -104，必须在派发前停掉。
+        if not is_game_login_qr(qr_data):
+            qr_log(f"忽略非游戏登录码(缺 app_id/ticket): {qr_summary(qr_data)}", LogLevel.DEBUG)
+            return
+
+        # ticket 从 URL 参数取（对齐 Rust ticket_from_url），末尾 24 字符兜底
+        ticket = ticket_from_url(qr_data) or self._extract_ticket_from_qr(qr_data)
         if not ticket:
             qr_log("无法提取ticket", LogLevel.WARN)
             return
-        qr_log(f"Ticket: {ticket}, app_id: {app_id}")
+        # 脱敏：只打 ticket 前 8 位，不把完整凭证写进日志（优化.md P1-日志要求）
+        qr_log(f"Ticket前8位={ticket[:8]}, app_id={app_id}")
 
         if not self.selected_account:
             gui_log("请先选择一个账号", LogLevel.WARN)
             QMessageBox.warning(self, "提示", "请先选择一个账号")
             return
 
+        biz_key = biz_key_from_url(qr_data)
+
         # 对齐 C++ QRCodeForScreen/Stream：按服务器类型分流
         if self.selected_account.server_type == int(ServerType.BiliBili):
             # 崩坏3 B服：scanCheck + scanConfirm
             self.process_bilibili_login(ticket, qr_data)
         else:
-            # 官服：PandaScan + passport 扫码/确认
-            self.process_official_screen_login(ticket, app_id)
+            # 官服：PandaScan + passport 扫码/确认（biz_key 决定新游戏端点）
+            self.process_official_screen_login(ticket, app_id, biz_key)
 
     @staticmethod
     def _extract_ticket_from_qr(qr_data: str) -> str:
@@ -1494,12 +1526,14 @@ class MainWindow(QMainWindow):
             pass
         return qr_data[-24:] if len(qr_data) >= 24 else ""
 
-    def process_official_screen_login(self, ticket: str, app_id: int):
+    def process_official_screen_login(self, ticket: str, app_id: int, biz_key: str = ""):
         """官服屏幕/直播扫码登录（对齐 C++ LoginOfficial → PandaScanQRCode → continueLastLogin）
 
         1. PandaScanQRCode：向游戏内二维码 scan 端点发送扫码请求，获取 passport 二维码 URL
         2. 自动确认开启则直接继续；否则弹出确认对话框
         3. ScanPassportQRLogin + ConfirmPassportQRLogin：使用已登录账号的 stoken/mid 完成授权
+
+        biz_key 来自二维码 URL，新游戏（星布谷地 hyg_cn）靠它选端点，不能只靠 app_id。
         """
         account = self.selected_account
 
@@ -1511,24 +1545,50 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "登录状态失效，\n请重新添加账号！")
             return
 
-        scan_url = MhyApi.get_qrcode_scan_url(app_id)
-        qr_log(f"PandaScanQRCode: scan_url={scan_url}, app_id={app_id}", LogLevel.DEBUG)
+        # biz_key 优先选端点（星布谷地 hyg_cn），对齐 Rust scan_url_for_biz
+        scan_url = MhyApi.get_qrcode_scan_url(app_id, biz_key)
+        qr_log(
+            f"PandaScanQRCode: scan_url={scan_url}, app_id={app_id}, biz_key={biz_key or '空'}",
+            LogLevel.DEBUG,
+        )
 
         passport_url, retcode = self.api.panda_scan_qrcode(scan_url, ticket, app_id)
         if not passport_url:
+            # 按 retcode 分级（对齐 Rust commands.rs::panda_scan）：
+            # -107 已用 / -106 过期 / -104 非登录码，都是可预期的"非程序错误"，
+            # 用 WARN 记日志并给用户明确提示，绝不弹「扫码确认失败」误导为崩溃。
+            # 任何失败都在这里 return，停掉后续 passport 确认流程。
+            level = (
+                LogLevel.WARN if retcode in PANDA_BENIGN_RETCODES else LogLevel.ERROR
+            )
+            panda_detail = (
+                f"PandaScan: app_id={app_id}, biz_key={biz_key or '空'}, "
+                f"retcode={retcode}, passportUrl长度={len(passport_url)}"
+            )
+            qr_log(panda_detail, level)
+            always_log(
+                panda_detail, tag="Login",
+                level="WARN" if retcode in PANDA_BENIGN_RETCODES else "ERROR",
+            )
             if retcode == PANDA_RETCODE_QR_USED:
-                # 二维码已被使用/过期（直播流延迟时常见：画面上的码已被别人扫过）。
-                # 这类失败不是本程序错误，不弹「扫码确认失败」误导用户，也保持扫描器
-                # 继续运行等待下一张二维码。_last_ticket 保持不变，避免同一张失效码
-                # 被每帧重复提交；新 ticket 的二维码仍会被正常检测并提交。
                 self._qr_used_count += 1
                 gui_log(
                     f"二维码已被使用，等待下一张二维码…（第 {self._qr_used_count} 次）",
                     LogLevel.WARN,
                 )
-                return
-            gui_log("扫码确认失败！", LogLevel.WARN)
-            QMessageBox.warning(self, "提示", "扫码确认失败！")
+            elif retcode == PANDA_RETCODE_QR_EXPIRED:
+                gui_log("二维码已过期，等待下一张二维码…", LogLevel.WARN)
+            elif retcode == PANDA_RETCODE_NOT_LOGIN_QR:
+                # -104：app_id 与端点错配 / 不是游戏登录码。明确提示并停止后续
+                # 确认流程，避免用户误以为登录成功而继续等。
+                self._qr_used_count = 0
+                gui_log(
+                    "这不是游戏登录二维码（或已失效），已跳过。请确认扫描的是游戏内登录码。",
+                    LogLevel.WARN,
+                )
+                qr_log("retcode=-104：停止后续 passport 确认流程", LogLevel.WARN)
+            else:
+                gui_log(f"扫码失败（错误码 {retcode}），等待下一张二维码…", LogLevel.ERROR)
             return
 
         # 拿到有效 passport 二维码，重置「已被使用」计数
@@ -2020,6 +2080,7 @@ class MainWindow(QMainWindow):
 
         self._set_scan_button_state(self.btn_screen_scan, True)
         self._set_hint("正在监视屏幕...")
+        always_log("已启动屏幕监视", tag="scanner")
     
     def stop_screen_scan(self):
         """停止屏幕扫描"""
@@ -2038,6 +2099,7 @@ class MainWindow(QMainWindow):
         self._set_hint("屏幕监视已停止")
         QTimer.singleShot(1000, self._set_hint_empty)
         main_log("屏幕扫描已停止")
+        always_log("已停止屏幕监视", tag="scanner")
         self._screen_auto_started = False
     
     def toggle_screen_scan(self):
@@ -2107,7 +2169,11 @@ class MainWindow(QMainWindow):
             return
         
         self.current_stream_url = live_info.link
-        main_log(f"开始直播扫描: 平台={platform.name}, 房间号={room_id}, 流URL={live_info.link[:50]}...")
+        # 流地址只记平台/房间号/长度，不写完整 URL（对齐 Rust 脱敏）
+        main_log(f"开始直播扫描: 平台={platform.name}, 房间号={room_id}, 流URL长度={len(live_info.link)}")
+        always_log(
+            f"已启动直播间监视: platform={platform.name}, room={room_id}", tag="scanner"
+        )
         
         # 启动 StreamScanner 从直播流中检测二维码
         self.stream_scanner = StreamScanner()
@@ -2159,6 +2225,7 @@ class MainWindow(QMainWindow):
         self._set_hint("直播监视已停止")
         QTimer.singleShot(1000, self._set_hint_empty)
         main_log("直播扫描已停止")
+        always_log("已停止直播间监视", tag="scanner")
     
     def toggle_stream_scan(self):
         """切换直播流扫描状态"""
@@ -2326,13 +2393,32 @@ class MainWindow(QMainWindow):
     def show_cookie_refresh_dialog(self):
         """打开 Cookie 刷新弹窗"""
         dialog = CookieRefreshDialog(self)
-        dialog.exec()
+        self._cookie_refresh_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._cookie_refresh_dialog = None
 
     def show_platform_accounts(self):
         """查看抖音/B站自己的头像、用户ID与编号"""
         platform_log("打开「我的平台账号」，开始获取抖音/B站账号信息")
         from ui.profile_dialog import ProfileDialog
-        ProfileDialog(self).exec()
+        dialog = ProfileDialog(self)
+        dialog.logout_requested.connect(self._on_platform_logout)
+        dialog.exec()
+
+    def _on_platform_logout(self, platform: int):
+        """平台账号弹窗注销 Cookie：关掉残留的抖音登录 WebView（对齐 Rust cancel_douyin_qr）。"""
+        if platform != 0:
+            return
+        dialog = getattr(self, "_cookie_refresh_dialog", None)
+        if dialog is None:
+            return  # 正常模态流程下刷新弹窗已关闭，WebView 也已随之销毁
+        dialog._qr_generation += 1
+        dialog._douyin_closing = True
+        dialog._stop_douyin_web_login()
+        dialog._destroy_douyin_web_view()
+        gui_log("已关闭残留的抖音登录窗口，WebView Cookie 随 off-the-record profile 一起清除")
 
     def _show_info_dialog(self, title: str, body: QWidget, width: int = 520, height: int = 380):
         """统一风格的信息弹窗：自绘标题栏，不用 Windows 系统画的标题条"""

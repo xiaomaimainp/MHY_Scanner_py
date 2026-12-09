@@ -2,6 +2,7 @@
 import requests
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QGroupBox,
+    QMessageBox,
 )
 from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal
 from PyQt6.QtGui import QPixmap
@@ -39,9 +40,12 @@ class _ProfileWorker(QObject):
 
 
 class ProfileDialog(QDialog):
-    """查看两个平台的自己账号信息；打开即刷新，失败则显示上次缓存。"""
+    """查看两个平台的自己账号信息；打开即刷新，失败则清掉旧缓存并显示未登录。"""
 
     PLATFORM_NAMES = {0: "抖音", 1: "B站"}
+
+    # 通知主窗口关掉可能残留的抖音登录 WebView（对齐 Rust cancel_douyin_qr）
+    logout_requested = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -79,6 +83,13 @@ class ProfileDialog(QDialog):
             info.addWidget(uid)
             info.addWidget(number)
             row.addLayout(info, 1)
+
+            # 对齐 Rust ProfileDialog 的 LogOut 按钮：注销该平台 Cookie，回到游客态
+            logout_btn = QPushButton("注销")
+            logout_btn.setToolTip(f"注销{self.PLATFORM_NAMES[platform]} Cookie（回到游客态）")
+            logout_btn.clicked.connect(lambda _checked=False, p=platform: self._on_logout(p))
+            row.addWidget(logout_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
             self._cards[platform] = (avatar, name, uid, number)
             layout.addWidget(group)
 
@@ -132,14 +143,52 @@ class ProfileDialog(QDialog):
             name.setText("正在获取...")
 
     def _on_profile_finished(self, platform: int, profile: dict, avatar_bytes: bytes):
+        cfg = ConfigManager()
+        name = self.PLATFORM_NAMES[platform]
         if profile.get("ok"):
             cached = {k: v for k, v in profile.items() if k != "avatar_bytes"}
             try:
-                ConfigManager().update_platform_profile(platform, cached)
-                platform_log(f"{self.PLATFORM_NAMES[platform]}账号信息已缓存", LogLevel.DEBUG)
+                cfg.update_platform_profile(platform, cached)
+                platform_log(f"{name}账号信息已缓存", LogLevel.DEBUG)
             except Exception as e:
                 platform_log(f"账号信息缓存失败: {e}", LogLevel.WARN)
+        else:
+            # 对齐 Rust：失败/未登录必须清掉旧缓存，否则注销或 Cookie 过期后
+            # 界面还显示上一次的账号，点「刷新信息」看起来像没反应。
+            try:
+                cfg.clear_platform_profile(platform)
+                platform_log(f"{name}账号信息获取失败，已清除旧缓存", LogLevel.DEBUG)
+            except Exception as e:
+                platform_log(f"清除账号信息缓存失败: {e}", LogLevel.WARN)
         self._render(platform, profile, avatar_bytes)
+
+    def _on_logout(self, platform: int):
+        """注销单个平台 Cookie（对齐 Rust logout_account）。"""
+        name = self.PLATFORM_NAMES[platform]
+        reply = QMessageBox.question(
+            self,
+            "注销确认",
+            f"确定要注销{name} Cookie 吗？\n注销后将回到游客态，需要重新扫码登录。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        cfg = ConfigManager()
+        try:
+            cfg.clear_platform_cookie(platform)
+            cfg.clear_platform_profile(platform)
+            # 抖音还要关掉可能残留的登录 WebView：off-the-record profile 随它一起销毁，
+            # 下次刷新二维码会拿到全新 cookie store，不会用旧 sessionid 秒退。
+            if platform == 0:
+                self.logout_requested.emit(platform)
+            platform_log(f"{name} Cookie 已清除，已回到游客态", LogLevel.INFO)
+        except Exception as e:
+            platform_log(f"注销{name} Cookie 失败: {e}", LogLevel.ERROR)
+            QMessageBox.warning(self, "注销失败", str(e))
+            return
+        # 立刻重拉一次，界面应显示「未登录」而不是旧账号
+        self.refresh()
 
     def _render(self, platform: int, profile: dict, avatar_bytes: bytes = b""):
         avatar, name, uid, number = self._cards[platform]

@@ -8,7 +8,7 @@
 - 原始项目 [DSVVA/MHY_Scanner](https://github.com/DSVVA/MHY_Scanner)（原 `Theresa-0328/MHY_Scanner`）
 - 本仓库 fork 自 `MR-LIYA/MHY_Scanner`（GitHub 原仓库已 404；现可在 [GitCode 镜像](https://gitcode.com/MR-LIYA/MHY_Scanner) 查看）
 
-- **当前版本**：`2026.12.02`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
+- **当前版本**：`2026.12.10`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
 - **项目主页**：<https://github.com/xiaomaimainp/MHY_Scanner_py>
 
 > 自用分支，**不做自动更新**：「帮助 → 项目主页」直接跳转仓库页面，不下载、不安装安装包；「设置 → 我的平台账号」查看抖音/B站自己的头像、用户ID与编号。
@@ -24,14 +24,14 @@
 - **短信登录**：手机号 + 验证码登录，触发风控时自动弹出极验 v4 滑块
 - **Cookie 登录**：粘贴 SToken Cookie 直接登录（`stuid` + `stoken` + `mid`）
 - **B站崩坏3登录**：BiliBili 服账号密码登录
-- **Cookie 刷新**：抖音 / B站 Cookie 刷新（设置 → 刷新Cookie），打开窗口或切换平台即自动生成二维码，另支持手动导入 Cookie
-- **我的平台账号**：查看抖音 / B站自己的头像、用户ID与编号（设置 → 我的平台账号）
+- **Cookie 刷新**：抖音 / B站 Cookie 刷新（设置 → 刷新Cookie），打开窗口或切换平台即自动生成二维码，另支持手动导入 Cookie；抖音走真实浏览器页面 + 抓码钩子，连续刷新稳定出码
+- **我的平台账号**：查看抖音 / B站自己的头像、用户ID与编号（设置 → 我的平台账号），支持单独「注销」该平台 Cookie 回到游客态
 - **屏幕扫描**：监视屏幕中出现的游戏内二维码，一键确认登录
 - **直播流扫描**：从 B站 / 抖音直播间实时检测二维码并自动登录；输入框支持**粘贴完整链接/分享文案自动识别平台并提取房间号**（`b23.tv` / `v.douyin.com` 短链自动跟随跳转）
 - **直播间历史**：历史直播间下拉显示头像、开播/未开播/未查询状态、标题与主播名；支持点击文本区展开、删除键移除历史，启动时后台刷新状态
-- **二维码已用容错**：服务端返回 `-107 二维码已被使用` 时不再弹错误框、不停扫描，自动等待下一张二维码
+- **扫码容错**：增加 `app_id + ticket` 硬门槛，过滤活动码/抽奖码误报的 `-104`；`-107 二维码已被使用` 等待下一张、`-106` 过期提示，失败后不再继续确认流程
 - **多账号管理**：多账号存储、默认账号标记、服务器与备注编辑
-- **四种游戏**：崩坏3、原神、星穹铁道、绝区零
+- **五种游戏**：崩坏3、原神、星穹铁道、绝区零、星布谷地
 - **双服务器**：官服 + BiliBili 服（崩坏3）
 - **开关项**：自动二次确认（默认开）、登录后自动退出（默认关）、窗口置顶（默认关，仅当前会话、不持久化）、监视直播间时联动监视屏幕（默认关）
 - **内置配置编辑器**：JSON 语法高亮、行号、智能缩进、缩放
@@ -46,6 +46,7 @@
 | 原神 (Genshin Impact) | ✅ | ❌ |
 | 星穹铁道 (Honkai: Star Rail) | ✅ | ❌ |
 | 绝区零 (Zenless Zone Zero) | ✅ | ❌ |
+| 星布谷地 (HYG) | ✅ | ❌ |
 
 ---
 
@@ -259,9 +260,9 @@ pyinstaller --onefile --windowed \
 
 ### 日志
 
-- 位于 `log/`，单文件上限 100KB，自动滚动归档，保留 7 天
-- 源码运行输出控制台（DEBUG），打包后输出文件（WARN）
-- 日志已脱敏：`stoken` / `ltoken` / `mid` / 各类 token / 手机号 / 邮箱统一打码，`uid` / `ticket` 保留便于排查
+- 位于 `log/`，按启动会话切分为 `mhy_scanner_<session_id>.log`，并用硬链接维护固定入口 `mhy_scanner.log`；最多保留最近 10 份会话日志
+- 源码运行输出控制台（DEBUG），打包后输出文件（WARN）；启动/退出、扫码分流等关键路径用 always 日志强制落盘
+- 日志已脱敏：`stoken` / `ltoken` / `mid` / 各类 token / 手机号 / 邮箱统一打码，`ticket` 只保留前 8 位，流地址只记长度
 - 标签分类：`Main` / `GUI` / `Config` / `ConfigEditor` / `CookieRefresh` / `PlatformAccount` / `BiliBili` / `DouyinLive` / `Geetest` 等
 
 ---
@@ -301,6 +302,15 @@ pyinstaller --onefile --windowed \
 ## 更新日志
 
 > 版本号即更新日期，按改动当天填写；无迭代版本号。
+
+### 2026.12.10
+
+- **对齐 Rust 已验证实现**（P0）：修复抖音「点确定」崩溃（确认按钮先失效在途回调、停 worker、销毁离屏 WebView 再 accept）；`app_id` 兜底改用 `app_id_for(game)`，新增 `app_id + ticket` 硬门槛过滤活动码/抽奖码，`panda_scan` 按 `-104 / -106 / -107` 分流提示且失败即停后续确认。
+- **新增星布谷地**（P0）：`GameType.HYG = 13` / `biz_key = hyg_cn`，补齐 scan / confirm / query 端点、app_id 映射、游戏下拉与账号名称显示。
+- **抖音扫码稳定性**（P1）：generation 机制丢弃旧轮次迟到回调；每次刷新重建 WebView + off-the-record profile，不再复用残留 Cookie；抓码 hook 改为 `DocumentCreation` + `MainWorld` 注入（页面脚本执行前），补齐主动点登录按钮、DOM 兜底抓码与黑白像素过滤；页面加载/点按钮/抓码/失败诊断全程可追溯。真机连续多次刷新均能出码并完成扫码登录。
+- **日志**（P1）：按会话切分 `mhy_scanner_<session_id>.log` + 硬链接 latest，保留最近 10 份；新增 `always` 日志绕等级过滤、ticket 前 8 位脱敏、抓码诊断心跳与耗时统计。
+- **平台账号**：账号信息获取失败时清除旧缓存并展示未登录态，避免注销/Cookie 过期后仍显示上一个账号；每个平台卡片新增「注销」按钮，清 Cookie + 缓存并关掉残留抖音登录窗口。
+- **工程**：`优化.md` 加入 `.gitignore`；版本号统一为 `2026.12.10`。
 
 ### 2026.12.02
 

@@ -8,7 +8,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QFont
 
 from ui.main_window import MainWindow
-from core.logger import main_log, error
+from core.logger import main_log, error, always_log, session_id
 from utils.update import VERSION
 
 
@@ -48,7 +48,13 @@ def main():
     window.show()
 
     # 运行应用
+    always_log(
+        f"程序启动完成, session={session_id()}, version={VERSION}, "
+        f"window={window.width()}x{window.height()}",
+        tag="App",
+    )
     exit_code = app.exec()
+    always_log(f"程序退出, session={session_id()}, exit_code={exit_code}", tag="App")
 
     # 检查是否需要重启
     if window.should_restart:

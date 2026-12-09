@@ -203,6 +203,8 @@ cython_debug/
 # Temporary file for partial code execution
 tempCodeRunnerFile.py
 上游对比报告.md
+# 本地对比/优化记录，不进版本库
+优化.md
 # Ruff stuff:
 .ruff_cache/
 .vscode/settings.json

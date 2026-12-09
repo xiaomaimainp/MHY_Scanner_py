@@ -491,6 +491,32 @@ class ConfigManager:
         self._config.bilibili_cookie = value
         self._save_cookie()
 
+    def clear_platform_cookie(self, platform: int):
+        """注销单个平台的 Cookie：删 cookie.json 的 key + 清内存配置副本。
+
+        对齐 Rust commands::logout_account 的第 1、2 步。WebView 侧不在这里清：
+        抖音登录用的是 off-the-record profile，关掉登录窗口就天然干净。
+        """
+        key = "douyin_cookie" if platform == 0 else "bilibili_cookie"
+        legacy_key = "douyin_user_cookie" if platform == 0 else "bilibili_user_cookie"
+        with self._save_lock:
+            data = {}
+            if self._cookie_file.exists():
+                try:
+                    with open(self._cookie_file, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                except Exception as e:
+                    error(f"读取 Cookie 文件失败（注销继续）: {e}")
+                    data = {}
+            if isinstance(data, dict):
+                data.pop(key, None)
+                data.pop(legacy_key, None)  # 兼容旧版 key
+                self._atomic_write_json(self._cookie_file, data)
+            if platform == 0:
+                self._config.douyin_cookie = ""
+            else:
+                self._config.bilibili_cookie = ""
+
     @staticmethod
     def _profile_key(platform: int) -> str:
         return "douyin" if platform == 0 else "bilibili"
@@ -504,6 +530,16 @@ class ConfigManager:
         existing.update(profile)
         self._config.platform_profiles[key] = existing
         self.save_settings()
+
+    def clear_platform_profile(self, platform: int):
+        """删掉该平台账号信息缓存（对齐 Rust ProfileDialog 的 delete cached[key]）。
+
+        登录态失效 / 注销后必须清，否则「我的平台账号」会一直显示上一个账号。
+        """
+        key = self._profile_key(platform)
+        if key in self._config.platform_profiles:
+            del self._config.platform_profiles[key]
+            self.save_settings()
 
     def update_auto_exit(self, value: bool):
         self._config.auto_exit = value
