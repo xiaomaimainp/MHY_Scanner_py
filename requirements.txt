@@ -5,6 +5,7 @@ numpy
 Pillow
 mss
 pyzbar
+zxing-cpp
 qrcode
 requests
 curl_cffi

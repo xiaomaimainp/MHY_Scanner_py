@@ -8,7 +8,7 @@
 - 原始项目 [DSVVA/MHY_Scanner](https://github.com/DSVVA/MHY_Scanner)（原 `Theresa-0328/MHY_Scanner`）
 - 本仓库 fork 自 `MR-LIYA/MHY_Scanner`（GitHub 原仓库已 404；现可在 [GitCode 镜像](https://gitcode.com/MR-LIYA/MHY_Scanner) 查看）
 
-- **当前版本**：`2026.12.10`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
+- **当前版本**：`2026.12.25`（版本号即更新日期，统一定义于 `utils/update.py` 的 `VERSION`）
 - **项目主页**：<https://github.com/xiaomaimainp/MHY_Scanner_py>
 
 > 自用分支，**不做自动更新**：「帮助 → 项目主页」直接跳转仓库页面，不下载、不安装安装包；「设置 → 我的平台账号」查看抖音/B站自己的头像、用户ID与编号。
@@ -29,7 +29,8 @@
 - **屏幕扫描**：监视屏幕中出现的游戏内二维码，一键确认登录
 - **直播流扫描**：从 B站 / 抖音直播间实时检测二维码并自动登录；输入框支持**粘贴完整链接/分享文案自动识别平台并提取房间号**（`b23.tv` / `v.douyin.com` 短链自动跟随跳转）
 - **直播间历史**：历史直播间下拉显示头像、开播/未开播/未查询状态、标题与主播名；支持点击文本区展开、删除键移除历史，启动时后台刷新状态
-- **扫码容错**：增加 `app_id + ticket` 硬门槛，过滤活动码/抽奖码误报的 `-104`；`-107 二维码已被使用` 等待下一张、`-106` 过期提示，失败后不再继续确认流程
+- **扫码容错**：增加 `app_id + ticket` 硬门槛，过滤活动码/抽奖码误报的 `-104`；`-107 二维码已被使用` 等待下一张、`-106` 过期时从最近 8 条 ticket 环形缓冲「过期即换」再试（≤2 次），并在失败后停止后续确认流程
+- **低延迟扫码链路**（2026.12.25）：ffmpeg 固定 1280×720 `gray` 直通 + 单槽位最新帧；`zxingcpp` 快路径（1280×720 实测 2.3–3.1ms，原生多码、多码过滤排序）+ 后台 L4（Otsu/2× 放大 + `zxingcpp` → `WeChatQRCode` CNN 兜底，1s 限频不阻塞主路）；`-106` 过期即换缓冲 ticket；`[SCAN-STATS]` 每 5s 输出拉流/ decode P95、丢帧与生效引擎，登录收尾输出 `panda_ms/scan_ms/confirm_ms/total_ms`；日志脱敏覆盖 ticket/tk 的 dict 与 URL 形式
 - **多账号管理**：多账号存储、默认账号标记、服务器与备注编辑
 - **五种游戏**：崩坏3、原神、星穹铁道、绝区零、星布谷地
 - **双服务器**：官服 + BiliBili 服（崩坏3）
@@ -275,12 +276,13 @@ pyinstaller --onefile --windowed \
 | ------ | ------- | ------ | ------ |
 | PyQt6 | 6.11.0 | GUI 框架 | |
 | PyQt6-WebEngine | 6.11.0 | 极验滑块验证、Cookie 刷新浏览器内核 | **必需**（已含在 requirements） |
-| opencv-python | 5.0.0.93 | 图像取帧与二维码检测（`cv2`） | 非 headless 版 |
+| opencv-contrib-python | 5.1.0.95 | 图像取帧、Otsu/透视预处理与 `cv2.wechat_qrcode` 后台兜底 | 含 contrib，替代普通 opencv-python；5.1 wheel 已内嵌 WeChat 模型，无需外部模型文件 |
 | numpy | 2.5.1 | 帧数组处理 | opencv 依赖 |
 | requests | 2.34.2 | 所有 HTTP 请求 | |
 | Pillow | 12.3.0 | 图片二维码生成（`qrcode[pil]`） | |
 | mss | 10.2.0 | 屏幕截图 | |
-| pyzbar | 0.1.9 | 二维码解码（主用，OpenCV 兜底） | 需系统 zbar 库 |
+| zxing-cpp | 3.2.2 | 二维码解码主引擎（导入名 `zxingcpp`） | 1280×720 灰度实测 2.3–3.1ms，快于 pyzbar 4–5 倍、原生多码；缺失时自动回退 pyzbar |
+| pyzbar | 0.1.9 | `zxingcpp` 缺失时的二维码解码兜底 | 需系统 zbar 库 |
 | qrcode | 8.2 | 生成登录二维码 | |
 | cryptography | 49.0.0 | BSGamesdk RSA 签名 | |
 | curl_cffi | 0.16.0 | 模拟真实 TLS 指纹绕过 WAF | 已列入 `requirements.txt`；缺失时自动回退 `requests` |
@@ -302,6 +304,16 @@ pyinstaller --onefile --windowed \
 ## 更新日志
 
 > 版本号即更新日期，按改动当天填写；无迭代版本号。
+
+### 2026.12.25
+
+- **基线修复**：`api/api.py` 中模块级 `app_id_for` 误插进 `MhyApi` 类体（吞掉 20 个方法，导致 `panda_scan_qrcode` 缺失报 `AttributeError`）已移回模块顶层；`select_default_account` 在默认账号为空时自动选中首行，避免扫到码却因未选账号跳过确认。
+- **低延迟直播拉流**：`scanner/scanner.py` 重写 `_make_ffmpeg_iter`——固定 1280×720 + `format=gray` 直通、`flush_packets`、`probesize 262144 / analyzeduration 100000`、`-map 0:v:0? -an -sn -dn -fps_mode passthrough`、`stderr` 后台 drain、失败回退 `524288/300000` 并附 stderr 尾部；实测去掉 `+nobuffer`（本机静默 0 帧）与 `-avioflags direct`（`Packet mismatch 0 11 11`）后 ~263ms 出首帧。
+- **解码分层与组件选型**：`zxingcpp` 接入快路径（8 场景 × 6 引擎 1280×720 实测 2.3–2.8ms，重模糊与同帧三码均命中），`pyzbar` 降级为兜底；Otsu 与 `cv2.QRCodeDetector`（40–50ms）移出快路径；后台 L4（1s 限频 + 720p 输入）在 2× 放大/Otsu 后用 `zxingcpp`、最终 `WeChatQRCode` CNN 兜底；`requirements.txt` 新增 `zxing-cpp`。
+- **恶意快速切码适配**：多码全解 + `is_game_login_qr`/`get_game_type_from_url` 过滤排序；`deque(maxlen=8)` ticket 环形缓冲 + 已发送黑名单；`panda_scan` 返回 `-106` 时从缓冲取更新未发送 ticket 再试（≤2 次、间隔 50ms）。
+- **v2_ 凭据热路径减负**：对齐 ErYouScanner / DSVVA-MHY_Scanner，扫码热路径不再做 `exchange_v2_to_stoken` 三级探测（原固定 ~0.85s）；`MhyApi` 加 3600s TTL `_v2_cache`，`select_account_by_row` 触发 `_prewarm_v2_exchange` 后台预兑换（成功落盘长效 stoken，失败缓存结论）。实测 QR 命中→登录成功由 1.69s 降至 **0.767s**（快 54%）。
+- **日志与脱敏**：`[SCAN-STATS]` 每 5s 输出 `reader_fps/decode_fps/decode_avg/decode_p95/decode_max/dropped/hits/emits/frame/engine`；ffmpeg 成功打开打印脱敏生效命令；登录收尾打印 `status/panda_ms/scan_ms/confirm_ms/total_ms`；`core/logger.py` 修 `_TICKET_RE` 覆盖 `'ticket': '...'` 与 `tk=`；`[exchange_v2]` 记录缓存命中/结论。
+- **版本**：`utils/update.py` 与 README 版本号更新为 `2026.12.25`。
 
 ### 2026.12.10
 

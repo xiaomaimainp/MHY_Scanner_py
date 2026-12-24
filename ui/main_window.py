@@ -1,6 +1,7 @@
 import os
 import sys
 import threading
+import time
 
 # 支持直接 python ui/main_window.py 运行：把项目根目录加入 sys.path
 if __package__ in (None, ""):
@@ -873,6 +874,9 @@ class MainWindow(QMainWindow):
         """选中默认账号"""
         default_uid, default_server_type = self.config.get_default_account()
         if not default_uid:
+            # 未显式设置默认账号时自动选中第一行，避免扫到码却跳过确认
+            if self.account_table.rowCount() > 0:
+                self.select_account_by_row(0)
             return
         
         # 遍历表格找到默认账号（判断逻辑与 get_server_type_from_table 保持一致）
@@ -1535,6 +1539,7 @@ class MainWindow(QMainWindow):
 
         biz_key 来自二维码 URL，新游戏（星布谷地 hyg_cn）靠它选端点，不能只靠 app_id。
         """
+        t_login_start = time.monotonic()
         account = self.selected_account
 
         # 参考 ErYouScanner v2.0.3：不做账号预检，直接用账号 token 走
@@ -1552,7 +1557,35 @@ class MainWindow(QMainWindow):
             LogLevel.DEBUG,
         )
 
+        t_panda = time.monotonic()
         passport_url, retcode = self.api.panda_scan_qrcode(scan_url, ticket, app_id)
+        # 过期即换：panda_scan 返回 -106 时从 StreamScanner 环形缓冲取更新的未发送 ticket 再试（≤2 次）
+        tried = {ticket}
+        if self.stream_scanner:
+            self.stream_scanner.mark_ticket_sent(ticket)
+        swaps = 0
+        while not passport_url and retcode == PANDA_RETCODE_QR_EXPIRED and swaps < 2:
+            cands = self.stream_scanner.get_recent_tickets(exclude=ticket) if self.stream_scanner else []
+            cands = [u for u in cands if ticket_from_url(u) not in tried]
+            if not cands:
+                break
+            cand_url = cands[0]
+            cand_ticket = ticket_from_url(cand_url)
+            if not cand_ticket:
+                break
+            time.sleep(0.05)
+            tried.add(cand_ticket)
+            if self.stream_scanner:
+                self.stream_scanner.mark_ticket_sent(cand_ticket)
+            ticket = cand_ticket
+            qr_data = cand_url
+            gt, _ = get_game_type_from_url(cand_url)
+            app_id = app_id_from_url(cand_url, gt)
+            scan_url = MhyApi.get_qrcode_scan_url(app_id, biz_key)
+            swaps += 1
+            qr_log(f"过期即换：缓冲中更新的 ticket 前8位={cand_ticket[:8]}***（第 {swaps} 次）", LogLevel.INFO)
+            passport_url, retcode = self.api.panda_scan_qrcode(scan_url, ticket, app_id)
+        panda_ms = (time.monotonic() - t_panda) * 1000
         if not passport_url:
             # 按 retcode 分级（对齐 Rust commands.rs::panda_scan）：
             # -107 已用 / -106 过期 / -104 非登录码，都是可预期的"非程序错误"，
@@ -1619,32 +1652,23 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "错误", self.MID_HELP_TEXT)
             return
 
-        # 懒兑换：账号里若存的是短信登录拿到的原始 v2_ token（旧版本保存下来的），
-        # 直接拿去 passport 扫码会被 -100 拒绝。开扫前先兑换为长效 stoken，
-        # 并写回配置持久化，避免每次开扫都重换。
-        if account.token.startswith("v2_"):
-            ret, real_token, real_mid = self.api.exchange_v2_to_stoken(
-                account.token, account.uid, account.mid)
-            if ret == 0 and real_token:
-                account.token = real_token
-                if real_mid:
-                    account.mid = real_mid
-                qr_log("v2_ 已兑换为长效 stoken（开扫前懒兑换）", LogLevel.INFO)
-                try:
-                    self.config.save_accounts()
-                except Exception as _e:
-                    qr_log(f"保存兑换后的 stoken 失败: {_e}", LogLevel.WARN)
-            else:
-                qr_log(f"v2_ 兑换失败(retcode={ret})，短信登录凭证可能已过期，请重新短信登录",
-                       LogLevel.WARN)
+        # 对齐 ErYouScanner / DSVVA-MHY_Scanner：扫码热路径不做 v2_ 兑换，
+        # 直接拿原 token 走 passport scan/confirm（api._passport_qr_login 已 stoken/stoken_v2 双试）。
+        # v2_ -> 长效 stoken 仅由后台 _prewarm_v2_exchange 顺手尝试并落盘，绝不阻塞扫码。
 
+        t_scan = time.monotonic()
         ok = self.api.scan_passport_qr_login(passport_url, account.token, account.mid)
+        scan_ms = (time.monotonic() - t_scan) * 1000
         if not ok:
             gui_log("扫码二次确认失败！", LogLevel.ERROR)
             QMessageBox.warning(self, "提示", "扫码二次确认失败！")
             return
 
+        t_confirm = time.monotonic()
         ok = self.api.confirm_passport_qr_login(passport_url, account.token, account.mid)
+        confirm_ms = (time.monotonic() - t_confirm) * 1000
+        status = "SUCCESS" if ok else "FAILED"
+        qr_log(f"扫码登录收尾: status={status} panda_ms={panda_ms:.1f} scan_ms={scan_ms:.1f} "              f"confirm_ms={confirm_ms:.1f} total_ms={(time.monotonic() - t_login_start) * 1000:.1f}", LogLevel.INFO)
         if ok:
             gui_log("扫码登录成功！")
             QMessageBox.information(self, "成功", "扫码登录成功！")
@@ -1716,7 +1740,43 @@ class MainWindow(QMainWindow):
         self._update_avatar()
         
         self._update_default_action_text()
+        self._prewarm_v2_exchange()
     
+    def _prewarm_v2_exchange(self):
+        """后台预兑换 v2_ 凭据：成功则落盘长效 stoken，失败则缓存结论，
+        使扫码热路径不再重复三级 getGameToken（省约 0.85s）。"""
+        acc = self.selected_account
+        if not acc or not str(getattr(acc, 'token', '')).startswith('v2_'):
+            return
+        token, uid, mid = acc.token, acc.uid, acc.mid
+        gen = self._room_info_token
+
+        def worker():
+            try:
+                ret, real_token, real_mid = self.api.exchange_v2_to_stoken(token, uid, mid)
+                if ret == 0 and real_token:
+                    QTimer.singleShot(0, lambda: self._on_v2_exchanged(gen, token, real_token, real_mid))
+            except Exception as _e:
+                qr_log(f'v2_ 后台预兑换异常: {_e}', LogLevel.DEBUG)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_v2_exchanged(self, gen: int, old_token: str, real_token: str, real_mid: str):
+        """主线程落盘后台兑换成功的长效 stoken。"""
+        if gen != self._room_info_token:
+            return
+        acc = self.selected_account
+        if not acc or acc.token != old_token:
+            return
+        acc.token = real_token
+        if real_mid:
+            acc.mid = real_mid
+        try:
+            self.config.save_accounts()
+            qr_log('v2_ 后台预兑换成功，已落盘长效 stoken', LogLevel.INFO)
+        except Exception as _e:
+            qr_log(f'保存预兑换 stoken 失败: {_e}', LogLevel.WARN)
+
     def _update_default_action_text(self):
         """根据当前选中账号更新菜单栏和右键菜单文字"""
         if not self.selected_account:

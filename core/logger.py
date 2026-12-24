@@ -62,7 +62,7 @@ _JSON_TOKEN_RE = re.compile(
 # 短信登录下发的短期 token（v2_ 前缀长串）
 _V2_TOKEN_RE = re.compile(r"\bv2_[A-Za-z0-9._+/=-]{6,}")
 # 扫码 ticket / qr ticket：只留前 8 位，避免完整凭证进日志（对齐 Rust qr_summary）
-_TICKET_RE = re.compile(r"\b(ticket\s*[=:]\s*|Ticket前8位=)([A-Za-z0-9._-]{8,})", re.IGNORECASE)
+_TICKET_RE = re.compile(r"(ticket\s*[=:]\s*|Ticket前8位=|['\"]ticket['\"]\s*:\s*['\"]|['\"]?tk\s*[=:]\s*['\"]?)([A-Za-z0-9._-]{8,})", re.IGNORECASE)
 # 手机号 / 邮箱
 _PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")

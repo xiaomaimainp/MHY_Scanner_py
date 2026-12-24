@@ -3,6 +3,7 @@
 """
 import json
 import time
+import threading
 import random
 import hashlib
 import requests
@@ -394,6 +395,8 @@ class MhyApi:
         self.last_ticket = ""
         self.game_type = GameType.Genshin
         self.server_type = ServerType.Official
+        self._v2_cache = {}
+        self._v2_cache_lock = threading.Lock()
     
     def set_game_type(self, game_type: GameType):
         """设置游戏类型"""
@@ -915,24 +918,6 @@ class MhyApi:
         }.get(app_id, QRCODE_CONFIRM)
 
 
-def app_id_for(game_type: GameType) -> int:
-    """game → app_id 映射（对齐 Rust api.rs::app_id_for）。
-
-    旧版在二维码 URL 缺 app_id 时无条件兜底 return 1（崩坏3），
-    导致 game=4 却带 app_id=1 打 hk4e 端点 → 服务端 -104。
-    兜底必须按 game 走，保证端点与 app_id 一致。
-    """
-    mapping = {
-        GameType.Honkai3: 1,
-        GameType.Genshin: 4,
-        GameType.HonkaiStarRail: 8,
-        GameType.PJSH: 8,
-        GameType.ZenlessZoneZero: 12,
-        GameType.HYG: 13,
-        GameType.TearsOfThemis: 2,
-        GameType.Honkai3_BiliBili: 1,
-    }
-    return mapping.get(game_type, 2)
 
     @staticmethod
     def get_passport_qr_param(qr_code: str, key: str, terminators: str = "&") -> str:
@@ -1076,6 +1061,25 @@ def app_id_for(game_type: GameType) -> int:
             return False
 
     def exchange_v2_to_stoken(self, v2_token: str, uid: str, mid: str) -> Tuple[int, str, str]:
+        """带缓存的 v2_ -> 长效 stoken 兑换（同一 token 有效期内只探测一次）。
+        用户此前分析已确认：v2 过期时 getGameToken 返回 -100，无法凭空续期；
+        passport_qr_login 已支持 stoken/stoken_v2 双试，兑换失败仅警告并继续用原 token 扫。
+        缓存避免每张二维码都在扫码热路径白跑三级 getGameToken（约 0.85s）。"""
+        now = time.time()
+        with self._v2_cache_lock:
+            hit = self._v2_cache.get(v2_token)
+        if hit and now - hit[3] < 3600:
+            qr_log(f"[exchange_v2] 缓存命中(1h内不再探测), retcode={hit[0]}", LogLevel.DEBUG)
+            return hit[0], hit[1], hit[2]
+        ret, real_token, real_mid = self._exchange_v2_to_stoken_uncached(v2_token, uid, mid)
+        with self._v2_cache_lock:
+            if len(self._v2_cache) > 16:
+                self._v2_cache.clear()
+            self._v2_cache[v2_token] = (ret, real_token, real_mid, time.time())
+        qr_log(f"[exchange_v2] 结论已缓存(1h): retcode={ret} {'兑换成功' if ret == 0 else '兑换失败，继续用原 token 扫'}", LogLevel.INFO if ret == 0 else LogLevel.WARN)
+        return ret, real_token, real_mid
+
+    def _exchange_v2_to_stoken_uncached(self, v2_token: str, uid: str, mid: str) -> Tuple[int, str, str]:
         """把短信登录拿到的 v2_ token 兑换为真正的长效 stoken（对齐 ErYou 2.0.2 登录流程）
 
         1) GetGameTokenByStoken: GET /auth/api/getGameToken
@@ -1704,6 +1708,25 @@ def app_id_for(game_type: GameType) -> int:
             api_log(f"解析二维码URL异常: {e}", LogLevel.WARN)
             return "", ""
 
+
+def app_id_for(game_type: GameType) -> int:
+    """game → app_id 映射（对齐 Rust api.rs::app_id_for）。
+
+    旧版在二维码 URL 缺 app_id 时无条件兜底 return 1（崩坏3），
+    导致 game=4 却带 app_id=1 打 hk4e 端点 → 服务端 -104。
+    兜底必须按 game 走，保证端点与 app_id 一致。
+    """
+    mapping = {
+        GameType.Honkai3: 1,
+        GameType.Genshin: 4,
+        GameType.HonkaiStarRail: 8,
+        GameType.PJSH: 8,
+        GameType.ZenlessZoneZero: 12,
+        GameType.HYG: 13,
+        GameType.TearsOfThemis: 2,
+        GameType.Honkai3_BiliBili: 1,
+    }
+    return mapping.get(game_type, 2)
 
 def url_param(url: str, key: str) -> str:
     """从 URL 查询串取参数值（含 # 终止）。对齐 Rust models.rs::url_param。"""

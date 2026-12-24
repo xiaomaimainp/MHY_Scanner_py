@@ -3,11 +3,13 @@
 支持屏幕扫描和直播流扫描
 """
 import os
+import re
 import time
 import shutil
 import subprocess
 import traceback
 import queue
+from collections import deque
 import threading
 import cv2
 import numpy as np
@@ -32,6 +34,39 @@ try:
 except ImportError:
     USE_PYZBAR = False
     info("[ScreenScanner] pyzbar 未安装，使用 OpenCV 进行二维码检测")
+
+
+# 首选 ZXing-C++（Python wheel，实测 1280x720 灰度 2.3-3.1ms，原生多码）
+try:
+    import zxingcpp
+    USE_ZXINGCPP = True
+    ENGINE_NAME = 'zxingcpp'
+    info('[StreamScanner] 使用 zxingcpp 快路径')
+except ImportError:
+    zxingcpp = None
+    USE_ZXINGCPP = False
+    ENGINE_NAME = 'pyzbar'
+
+# WeChatQRCode CNN 后台兜底（懒加载模型，绝不进快路径）
+try:
+    _ = cv2.wechat_qrcode.WeChatQRCode
+    USE_WECHAT_QR = True
+except Exception:
+    USE_WECHAT_QR = False
+_WECHAT_DETECTOR = None
+
+def _to_gray2d(img: np.ndarray) -> np.ndarray:
+    """归一化任意输入为 2D 灰度（ffmpeg gray 输出 (h,w,1) 是 3D，不能直接当 2D）。"""
+    if img.ndim == 2:
+        return img
+    if img.ndim == 3:
+        if img.shape[2] == 1:
+            return img[:, :, 0]
+        if img.shape[2] == 3:
+            return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        if img.shape[2] == 4:
+            return cv2.cvtColor(img, cv2.COLOR_BGRA2GRAY)
+    return img
 
 
 class ScreenScanner(QThread):
@@ -72,7 +107,12 @@ class ScreenScanner(QThread):
             screenshot_ok = False
             consecutive_failures = 0
 
+            next_frame_at = 0.0
             while self._running:
+                now = time.monotonic()
+                if now < next_frame_at:
+                    time.sleep(next_frame_at - now)
+                next_frame_at = time.monotonic() + 0.05
                 try:
                     # 直接用 mss 公开的 monitors 属性取主显示器。
                     # 不要置 sct._monitors = None / []：老版本 mss 在 _monitors 为 None 时
@@ -252,6 +292,41 @@ class ScreenScanner(QThread):
         return ""
 
 
+def _decode_all(gray: np.ndarray) -> list:
+    """快解码：优先 zxingcpp（多码、tryDownscale/tryRotate），缺失时回退 pyzbar。返回该帧全部 URL。"""
+    if USE_ZXINGCPP:
+        try:
+            out = zxingcpp.read_barcodes(
+                gray, formats=zxingcpp.BarcodeFormat.QRCode,
+                try_downscale=True, try_rotate=True,
+            )
+            return [r.text for r in out if r is not None and getattr(r, 'text', '')]
+        except Exception:
+            pass
+    if USE_PYZBAR:
+        try:
+            objs = qr_decode(gray, symbols=[ZBarSymbol.QRCODE])
+            return [o.data.decode('utf-8') for o in objs if o is not None and getattr(o, 'data', b'')]
+        except Exception:
+            pass
+    return []
+
+
+def _wechat_decode(gray: np.ndarray) -> list:
+    """WeChatQRCode CNN 兜底（懒加载，后台低频调用；OpenCV 5.1 wheel 模型已内嵌于 cv2.pyd）。"""
+    global _WECHAT_DETECTOR
+    if not USE_WECHAT_QR:
+        return []
+    try:
+        if _WECHAT_DETECTOR is None:
+            _WECHAT_DETECTOR = cv2.wechat_qrcode.WeChatQRCode()
+        res = _WECHAT_DETECTOR.detectAndDecode(gray)
+        results = res[0] if isinstance(res, (tuple, list)) and res else []
+        return [r for r in (results or []) if r]
+    except Exception:
+        return []
+
+
 class StreamScanner(QThread):
     """
     直播流二维码扫描器
@@ -272,6 +347,12 @@ class StreamScanner(QThread):
         self._used_tickets = set()  # 已处理的ticket，防止重复检测
         self._headers = {}          # 打开直播流所需的 HTTP 头（对齐 C++ GetStreamLink 的 heards）
         self._proc = None           # ffmpeg 子进程（对齐 C++ avformat_open_input）
+        self._heavy_result = queue.Queue(maxsize=1)  # L4 后台重兜底结果
+        self._heavy_last_ts = 0.0
+        self._heavy_busy = False
+        self._ticket_ring = deque(maxlen=8)
+        self._sent_tickets = set()
+        self._last_candidates = []
         
         # 二维码检测器
         self.detector = cv2.QRCodeDetector()
@@ -295,6 +376,8 @@ class StreamScanner(QThread):
                 self._proc.terminate()
                 if self._proc.stdout:
                     self._proc.stdout.close()
+                if self._proc.stderr:
+                    self._proc.stderr.close()
             except Exception:
                 pass
             try:
@@ -324,7 +407,10 @@ class StreamScanner(QThread):
         open_err = ""
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg:
-            frame_iter, open_err = self._make_ffmpeg_iter(ffmpeg)
+            try:
+                frame_iter, open_err = self._make_ffmpeg_iter(ffmpeg)
+            except Exception as e:
+                frame_iter, open_err = None, str(e)
             if frame_iter is None:
                 scanner_log(f"[StreamScanner] ffmpeg 打开失败: {open_err}", LogLevel.WARN)
         if frame_iter is None:
@@ -338,13 +424,24 @@ class StreamScanner(QThread):
 
         # 最新帧队列：最多保留 1 帧，reader 拉到新帧时挤掉旧帧，保证检测基于当前画面
         latest = queue.Queue(maxsize=1)
+        stats_t0 = time.monotonic()
+        stat_frames = 0
+        stat_drop = 0
+        stat_decode_sum = 0.0
+        stat_decode_max = 0.0
+        stat_decode_ms = []
+        stat_hits = 0
+        stat_emits = 0
+        stat_frame_size = (0, 0)
 
         def reader():
+            nonlocal stat_drop
             try:
                 for frame in frame_iter:
                     if not self._running:
                         break
                     if latest.full():
+                        stat_drop += 1
                         try:
                             latest.get_nowait()
                         except queue.Empty:
@@ -366,16 +463,48 @@ class StreamScanner(QThread):
                 continue
 
             self._frame_count += 1
+            stat_frames += 1
+            stat_frame_size = frame.shape[:2]
+            now_stat = time.monotonic()
+            if now_stat - stats_t0 >= 5.0:
+                sec = now_stat - stats_t0
+                samples = sorted(stat_decode_ms)
+                p95 = samples[int(len(samples) * 0.95)] if samples else 0.0
+                avg = stat_decode_sum / len(samples) if samples else 0.0
+                scanner_log(
+                    f"[SCAN-STATS] reader_fps={stat_frames/sec:.1f} decode_fps={len(samples)/sec:.1f} "
+                    f"decode_avg={avg:.1f}ms decode_p95={p95:.1f}ms decode_max={stat_decode_max:.1f}ms "
+                    f"dropped={stat_drop} hits={stat_hits} emits={stat_emits} "
+                    f"frame={stat_frame_size[1]}x{stat_frame_size[0]} engine={ENGINE_NAME}", LogLevel.INFO,
+                )
+                stats_t0 = now_stat
+                stat_frames = 0
+                stat_drop = 0
+                stat_decode_sum = 0.0
+                stat_decode_max = 0.0
+                stat_decode_ms.clear()
+                stat_hits = 0
+                stat_emits = 0
 
-            # ffmpeg 路径已统一缩放到 1280x720；cv2 路径按需缩放
-            if frame.shape[1] > 1280 or frame.shape[0] > 720:
+            # 保持源分辨率保留小码像素；仅超宽帧(>1600)封顶到 1280 控制 pyzbar 耗时
+            if frame.shape[1] > 1600:
                 h, w = frame.shape[:2]
-                scale = min(1280 / w if w > 1280 else 1.0, 720 / h if h > 720 else 1.0)
-                if scale != 1.0:
-                    frame = cv2.resize(frame, (int(w * scale), int(h * scale)))
+                frame = cv2.resize(frame, (1280, int(h * 1280 / w)), interpolation=cv2.INTER_AREA)
 
-            # 检测并解码二维码（每帧都检测，不再跳帧）
-            qr_data = self._detect_qr(frame)
+            # L4 后台重兜底结果优先级最高，走同一套校验与去重，绝不阻塞快路径
+            try:
+                heavy_qr = self._heavy_result.get_nowait()
+            except queue.Empty:
+                heavy_qr = ""
+            t_decode = time.monotonic()
+            qr_data = heavy_qr if heavy_qr else self._detect_qr(frame)
+            decode_ms = (time.monotonic() - t_decode) * 1000
+            if not heavy_qr:
+                stat_decode_sum += decode_ms
+                stat_decode_max = max(stat_decode_max, decode_ms)
+                stat_decode_ms.append(decode_ms)
+                if len(stat_decode_ms) > 300:
+                    stat_decode_ms.pop(0)
 
             # 二维码验证（对齐 Rust scanner.rs::process_qr，与屏幕扫描同一套硬门槛）
             if qr_data and len(qr_data) >= 85:
@@ -397,6 +526,12 @@ class StreamScanner(QThread):
                 if not ticket or ticket == self._last_ticket:
                     continue
                 self._last_ticket = ticket
+                stat_hits += 1
+                self._ticket_ring.append((ticket, qr_data, time.monotonic()))
+                for cand in getattr(self, '_last_candidates', []):
+                    ct = ticket_from_url(cand)
+                    if ct and ct != ticket and not any(x[0] == ct for x in self._ticket_ring):
+                        self._ticket_ring.append((ct, cand, time.monotonic()))
 
                 app_id = app_id_from_url(qr_data, game_type)
                 scanner_log(
@@ -405,64 +540,105 @@ class StreamScanner(QThread):
                 )
                 self.qrcode_game_detected.emit(qr_data, int(game_type), app_id)
                 self.qrcode_detected.emit(qr_data)
+                stat_emits += 1
 
         t.join(timeout=2)
         self.scan_finished.emit(True)
 
     def _make_ffmpeg_iter(self, ffmpeg: str):
-        """用 ffmpeg 子进程管道打开直播流（对齐 C++ setUrl + avformat_open_input）。
+        """低延迟稳定版：固定 1280x720 gray 直通（rawvideo 无帧头，零等待读首帧）；
+        去掉 +nobuffer（本机对 B站 FLV 静默 0 帧），probesize 262144 / analyzeduration 100000，
+        stderr 后台 drain 防死锁，失败自动回退稳健 profile 并附带 stderr 尾部便于归因。
         返回 (生成器, None) 成功，或 (None, 错误描述) 失败。"""
-        try:
-            W, H = 1280, 720
-            # 对齐 C++ QRCodeForStream::setUrl 的 ffmpeg 选项
+        W, H = 1280, 720
+        frame_size = W * H
+
+        def build_cmd(probesize: int, analyzeduration: int):
             cmd = [
-                ffmpeg, "-v", "error",
-                "-rw_timeout", "5000000",   # 读超时 5s
-                "-probesize", "1024",
-                "-max_delay", "0",
-                "-fflags", "+nobuffer",
-                "-flags", "low_delay",
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-rw_timeout", "5000000",
+                "-probesize", str(probesize), "-analyzeduration", str(analyzeduration),
+                "-max_delay", "0", "-fflags", "flush_packets",
+                "-flags", "low_delay", "-flags2", "+fast",
+                "-rtbufsize", "128k", "-threads", "1", "-thread_type", "slice",
             ]
-            # 对齐 C++ GetStreamLink：B站流带 Referer/Origin/User-Agent
             ua = self._headers.get("User-Agent")
             if ua:
                 cmd += ["-user_agent", ua]
             if self._headers:
                 hdr = "".join(f"{k}: {v}\r\n" for k, v in self._headers.items())
                 cmd += ["-headers", hdr]
-            cmd += ["-i", self._stream_url,
-                    "-vf", f"scale={W}:{H}",
-                    "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+            cmd += [
+                "-i", self._stream_url,
+                "-map", "0:v:0?", "-an", "-sn", "-dn",
+                "-vf", f"scale={W}:{H},format=gray", "-fps_mode", "passthrough",
+                "-f", "rawvideo", "-pix_fmt", "gray", "-",
+            ]
+            return cmd
 
-            self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=10 ** 7
+        def open_once(probesize: int, analyzeduration: int):
+            proc = subprocess.Popen(
+                build_cmd(probesize, analyzeduration),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                bufsize=10 ** 7,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            self._proc = proc
+            stderr_tail = []
 
-            frame_size = W * H * 3
-            first = self._proc.stdout.read(frame_size)
-            if not first or len(first) < frame_size:
-                rc = self._proc.poll()
-                self._cleanup_proc()
-                return None, f"ffmpeg 打开失败(退出码 {rc})" if rc is not None else "ffmpeg 读取首帧失败"
-
-            first_frame = np.frombuffer(first, dtype=np.uint8).reshape(H, W, 3)
-
-            def gen():
+            def drain():
                 try:
-                    yield first_frame
-                    while self._running:
-                        raw = self._proc.stdout.read(frame_size)
-                        if not raw or len(raw) < frame_size:
-                            self.stream_status.emit("直播流已断开")
-                            break
-                        yield np.frombuffer(raw, dtype=np.uint8).reshape(H, W, 3)
-                finally:
-                    self._cleanup_proc()
+                    for raw in iter(proc.stderr.readline, b""):
+                        stderr_tail.append(raw.decode("utf-8", errors="replace").strip())
+                        if len(stderr_tail) > 30:
+                            stderr_tail.pop(0)
+                except Exception:
+                    pass
 
-            return gen(), None
-        except Exception as e:
-            self._cleanup_proc()
-            return None, str(e)
+            threading.Thread(target=drain, daemon=True).start()
+            first = proc.stdout.read(frame_size)
+            if not first or len(first) < frame_size:
+                rc = proc.poll()
+                tail = " | ".join(l for l in stderr_tail[-3:] if l)[:240]
+                self._cleanup_proc()
+                return None, f"ffmpeg 打开失败(rc={rc}, probesize={probesize}): {tail}"
+            safe = []
+            hide = False
+            for part in build_cmd(probesize, analyzeduration):
+                if hide:
+                    safe.append("<redacted>")
+                    hide = False
+                    continue
+                if part in ("-i", "-headers"):
+                    safe.append(part)
+                    hide = True
+                    continue
+                safe.append(part)
+            scanner_log(
+                f"[StreamScanner] ffmpeg 生效(probesize={probesize},analyzeduration={analyzeduration}): {' '.join(safe)}",
+                LogLevel.INFO,
+            )
+            return np.frombuffer(first, dtype=np.uint8).reshape(H, W), None
+
+        first_frame, err = open_once(262144, 100000)
+        if first_frame is None:
+            first_frame, err2 = open_once(524288, 300000)
+            if first_frame is None:
+                return None, f"{err}; 回退失败: {err2}"
+
+        def gen():
+            try:
+                yield first_frame
+                while self._running:
+                    raw = self._proc.stdout.read(frame_size)
+                    if not raw or len(raw) < frame_size:
+                        self.stream_status.emit("直播流已断开")
+                        break
+                    yield np.frombuffer(raw, dtype=np.uint8).reshape(H, W)
+            finally:
+                self._cleanup_proc()
+
+        return gen(), None
 
     def _make_cv2_iter(self):
         """回退：用 OpenCV 打开直播流（无法携带自定义 HTTP 头）"""
@@ -499,38 +675,84 @@ class StreamScanner(QThread):
             return qr_data.split("ticket=")[-1][:24]
         return ""
 
-    def _detect_qr(self, img: np.ndarray) -> str:
-        """检测并解码二维码（轻量：pyzbar 直接解码 + 灰度二值化重试 + OpenCV 兜底；
-        不做 2 倍放大等重策略，保证直播检测实时性）"""
-        if USE_PYZBAR:
+    def _push_heavy(self, qr_data: str):
+        if not qr_data:
+            return
+        if self._heavy_result.full():
             try:
-                img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                decoded_objects = qr_decode(img_rgb, symbols=[ZBarSymbol.QRCODE])
-                if decoded_objects:
-                    return decoded_objects[0].data.decode('utf-8')
-            except Exception:
+                self._heavy_result.get_nowait()
+            except queue.Empty:
                 pass
-
-            # 轻量重试：灰度 + 自适应二值化（直播画面常有压缩噪点，成本很低）
-            try:
-                gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-                binary = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                               cv2.THRESH_BINARY, 21, 5)
-                img_rgb = cv2.cvtColor(binary, cv2.COLOR_GRAY2RGB)
-                decoded_objects = qr_decode(img_rgb, symbols=[ZBarSymbol.QRCODE])
-                if decoded_objects:
-                    return decoded_objects[0].data.decode('utf-8')
-            except Exception:
-                pass
-
         try:
-            qr_data, vertices, _ = self.detector.detectAndDecode(img)
-            if qr_data:
-                return qr_data
-        except Exception:
+            self._heavy_result.put_nowait(qr_data)
+        except queue.Full:
             pass
 
+    def _schedule_heavy(self, gray: np.ndarray):
+        """L4 重兜底：独立线程 + 1s 限频 + 720p 输入 + Otsu/2× 放大 + zxingcpp，最后 WeChatQRCode CNN。
+        绝不阻塞快路径。"""
+        now = time.monotonic()
+        if self._heavy_busy or now - self._heavy_last_ts < 1.0:
+            return
+        self._heavy_last_ts = now
+        self._heavy_busy = True
+        h, w = gray.shape[:2]
+        small = gray
+        if w > 1280 or h > 720:
+            scale = min(1280 / w, 720 / h)
+            small = cv2.resize(gray, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+
+        def worker():
+            try:
+                scaled = cv2.resize(small, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+                _, otsu = cv2.threshold(scaled, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                for frame in (scaled, otsu):
+                    urls = _decode_all(frame)
+                    if urls:
+                        self._push_heavy(urls[0])
+                        return
+                urls = _wechat_decode(small)
+                if urls:
+                    self._push_heavy(urls[0])
+            except Exception:
+                pass
+            finally:
+                self._heavy_busy = False
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _detect_qr(self, img: np.ndarray) -> str:
+        """快路径：2D 灰度单次 zxingcpp 全解（多码按面积排序），仅失败时触发 L4 后台。"""
+        gray = _to_gray2d(img)
+        urls = _decode_all(gray)
+        if urls:
+            good = []
+            for u in urls:
+                if (len(u) >= 85 and is_game_login_qr(u)
+                        and get_game_type_from_url(u)[0] != GameType.UNKNOW):
+                    good.append(u)
+            if good:
+                self._last_candidates = good
+                return good[0]
+        self._schedule_heavy(gray)
         return ""
+
+    def get_recent_tickets(self, exclude: str = "", limit: int = 2) -> list:
+        """返回环形缓冲中最近、未发送过的有效候选 URL（供 panda_scan 过期即换）。"""
+        out = []
+        for ticket, url, _ts in reversed(list(self._ticket_ring)):
+            if ticket == exclude or ticket in self._sent_tickets:
+                continue
+            if url not in out:
+                out.append(url)
+            if len(out) >= limit:
+                break
+        return out
+
+    def mark_ticket_sent(self, ticket: str):
+        self._sent_tickets.add(ticket)
+        if len(self._sent_tickets) > 64:
+            self._sent_tickets.clear()
 
 
 def decode_qr_from_image(img: np.ndarray) -> Tuple[bool, str]:
