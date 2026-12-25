@@ -1,6 +1,6 @@
 PyQt6
 PyQt6-WebEngine
-opencv-python
+opencv-contrib-python
 numpy
 Pillow
 mss
